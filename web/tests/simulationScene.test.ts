@@ -760,12 +760,12 @@ describe('XR render-loop handoff', () => {
       latencyMs: null,
       hardwareVerified: false,
     } as const;
-    const scene = {
+    const scene = Object.assign(Object.create(SimulationScene.prototype), {
       armSafetyState: snapshot,
       questControllerSupported: null,
       runtimeSummary,
       vrSafetyPanel: {update},
-    };
+    });
 
     SimulationScene.prototype.setQuestControllerSupport.call(scene as never, false);
     expect(scene.questControllerSupported).toBe(false);
@@ -781,7 +781,7 @@ describe('XR render-loop handoff', () => {
     const actualQ = [0.11, -0.22, 0.33, -0.44, 0.55, -0.66];
     const setJointAngles = vi.fn();
     const update = vi.fn();
-    const scene = {
+    const scene = Object.assign(Object.create(SimulationScene.prototype), {
       armSafetyState: {
         phase: 'locked', connected: true, connectionState: 'connected', eligible: false,
         armed: false, pending: false, mode: 'READY', fault: null, faultRecoverable: false,
@@ -812,7 +812,7 @@ describe('XR render-loop handoff', () => {
       targetMarker: new THREE.Group(),
       controllerPosition: new THREE.Vector3(),
       controllerQuaternion: new THREE.Quaternion(),
-    };
+    });
 
     (SimulationScene.prototype.setRuntimeSummary as Function).call(scene, {
       backend: 'LEBAI_FAKE',

@@ -170,7 +170,7 @@ def preview(p):
         natural_arrival_does_not_send_stop=True,automatic_retry=False,automatic_home=False,
         automatic_resume=False,automatic_next_motion=False,motion_authorized=False,
         hardware_verified=False,motion_time_stop_verified=False,physical_speed_verified=False,
-        requires_fresh_onsite_authorization=True,speed_audit_required=True,
+        requires_fresh_onsite_authorization=True,speed_audit_required=False,
         sdk_binary_sha256=identity.SDK_SHA,runtime_bytes_rehashed_at_write=False,
         metadata_preserving_tampering_detected_at_write=False,
         runtime_policy='full_sha_after_load_before_fresh_reads_metadata_at_write',

@@ -4,10 +4,11 @@ from app.control.finite_position_types import INPUT_NS
 
 
 class PositionAccelerationMonitor:
+    maximum_limit=.2
     consecutive_samples=3
 
     def __init__(self,limit,*,numeric_epsilon=0.):
-        if type(limit) not in (int,float) or not math.isfinite(limit) or not 0<limit<=.2:
+        if type(limit) not in (int,float) or not math.isfinite(limit) or not 0<limit<=self.maximum_limit:
             raise ValueError('position_acceleration_limit_invalid')
         if type(numeric_epsilon) not in (int,float) or not 0<=numeric_epsilon<=1e-9:
             raise ValueError('position_acceleration_epsilon_invalid')

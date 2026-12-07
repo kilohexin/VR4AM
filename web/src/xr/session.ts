@@ -1,5 +1,6 @@
-import type {ConstraintKind, Quat, VRFrame, VisibilityState} from '../protocol/messages';
+import type {ConstraintKind, Pose, Quat, VRFrame, VisibilityState} from '../protocol/messages';
 import {createVRFrame} from '../scenes/simulationScene';
+import {graspSceneYaw} from './graspSceneYaw';
 import {
   invalidControllerSample,
   readControllers,
@@ -20,7 +21,7 @@ type HapticGamepad = Gamepad & {
 };
 
 export interface XRRenderHost {
-  startXR(session: XRSession, loop: XRFrameRequestCallback): Promise<void>;
+  startXR(session: XRSession, loop: XRFrameRequestCallback, mode?: 'immersive-ar'): Promise<void>;
   stopXR(): Promise<void>;
   updateXRPresentation(sample: XRPresentationSample, nowMs: number): void;
   renderXR(nowMs: number): void;
@@ -31,21 +32,25 @@ export interface XRPresentationSample {
   right: ControllerSample;
   headY: number | null;
   headQ?: Quat | null;
+  arHead?: Pose | null;
+  workspaceYaw?: number;
 }
 
 export type XRSessionStatus =
   | {state: 'idle'}
-  | {state: 'starting'; message?: string}
-  | {state: 'active'}
+  | {state: 'starting'; message?: string; mode?: 'immersive-ar'}
+  | {state: 'active'; mode?: 'immersive-ar'}
   | {state: 'error'; message: string};
 
 export interface XRSessionControllerOptions {
   xr?: XRSystem;
   host: XRRenderHost;
-  onFrame(frame: VRFrame): void;
+  onFrame(frame: VRFrame,head?:Pose|null,workspaceYaw?:number|null): void;
+  usesAlignedWorkspace?(): boolean;
   onController(state: {tracking: boolean; grip: boolean; trigger: number}): void;
   onArmRequest?(): void;
-  onClawHold?(direction:-1|0|1,nowMs:number):void;
+  onGraspButton?(pressed:boolean):void;
+  onClawHold?(direction:-1|0|1,nowMs:number,tracked?:boolean):void;
   onStopOrResetRequest?(): void;
   onControllerSupport?(supported: boolean | null): void;
   onDisarm(): void;
@@ -59,6 +64,7 @@ interface SessionContext {
   readonly generation: number;
   readonly session: XRSession;
   readonly referenceSpace: XRReferenceSpace;
+  readonly ar: boolean;
   readonly sessionId: string;
   readonly activationSettled: Promise<void>;
   readonly settleActivation: () => void;
@@ -72,6 +78,7 @@ interface SessionContext {
   armLatch: {pressed: boolean; releaseSeen: boolean};
   stopLatch: {pressed: boolean; releaseSeen: boolean};
   clawReleasedSeen:boolean;
+  workspaceYaw?:number|null;
   suspended: boolean;
   activationComplete: boolean;
   ending: boolean;
@@ -95,6 +102,10 @@ export class XRSessionController {
     return this.current !== null && !this.current.ending;
   }
 
+  get isAR(): boolean {
+    return this.isActive && this.current?.ar === true;
+  }
+
   setConstraint(constraint: ConstraintKind | null): void {
     if (constraint === this.lastConstraint) return;
     const shouldPulse = constraint !== null;
@@ -108,14 +119,25 @@ export class XRSessionController {
     if (actuator) void actuator.pulse(0.35, 40).catch(() => undefined);
   }
 
-  async enterVR(): Promise<void> {
+  enterVR(): Promise<void> {
+    return this.enter('immersive-vr');
+  }
+
+  enterAR(): Promise<void> {
+    return this.enter('immersive-ar');
+  }
+
+  private async enter(mode: 'immersive-vr' | 'immersive-ar'): Promise<void> {
     if (this.disposed || this.enteringGeneration !== null || this.current || this.cleanupPromise || this.exitPromise) return;
     const generation = ++this.generation;
     this.enteringGeneration = generation;
     this.signalSafety();
+    const ar = mode === 'immersive-ar';
+    const label = ar ? 'AR' : 'VR';
+    const modeStatus = ar ? {mode: 'immersive-ar' as const} : {};
     let stage='检测设备支持';
     let pendingSession:XRSession|null=null;
-    const progress=(message:string)=>{stage=message;this.options.onStatus({state:'starting',message});};
+    const progress=(message:string)=>{stage=message;this.options.onStatus({state:'starting',message,...modeStatus});};
     progress(stage);
     const startupTimer=setTimeout(()=>{
       if(!this.entryIsLive(generation))return;
@@ -123,43 +145,45 @@ export class XRSessionController {
       const context=this.current;
       if(context){void this.finishSession(context,false);void safeEnd(context.session);}
       else{this.signalSafety();if(pendingSession)void safeEnd(pendingSession);}
-      this.fail(`VR 启动超时（${stage}），已撤销控制。请确认头显内权限提示；仍无响应请刷新页面。`);
+      this.fail(`${label} 启动超时（${stage}），已撤销控制。请确认头显内权限提示；仍无响应请刷新页面。`);
     },15000);
     try {
       const xr = this.options.xr;
       if (!xr) {
         this.failIfEntryLive(generation, globalThis.isSecureContext===false
-          ?'VR 需要安全连接，请在头显浏览器打开 HTTPS 地址。':'此浏览器不支持 WebXR');
+          ?`${label} 需要安全连接，请在头显浏览器打开 HTTPS 地址。`:'此浏览器不支持 WebXR');
         return;
       }
 
-      let supported = false;
-      try {
-        supported = await xr.isSessionSupported('immersive-vr');
-      } catch {
-        this.failIfEntryLive(generation, '无法检测 VR 支持，请使用 Quest 浏览器重试。');
-        return;
-      }
-      if (!this.entryIsLive(generation)) return;
-      if (!supported) {
-        this.fail('当前设备不支持沉浸式 VR');
-        return;
+      if (!ar) {
+        let supported = false;
+        try {
+          supported = await xr.isSessionSupported(mode);
+        } catch {
+          this.failIfEntryLive(generation, '无法检测 VR 支持，请使用 Quest 浏览器重试。');
+          return;
+        }
+        if (!this.entryIsLive(generation)) return;
+        if (!supported) {
+          this.fail('当前设备不支持沉浸式 VR');
+          return;
+        }
       }
 
       let session: XRSession;
       try {
         progress('等待头显授权');
-        session = await xr.requestSession('immersive-vr', {requiredFeatures: ['local-floor']});
+        session = await xr.requestSession(mode, {requiredFeatures: ['local-floor']});
         pendingSession=session;
       } catch (error) {
         const name=error instanceof DOMException?error.name:'';
         const message=name==='SecurityError'||name==='NotAllowedError'
-          ?'VR 权限被拒绝：请在头显浏览器使用 HTTPS 地址，允许沉浸式 VR 后再次点击进入。'
+          ?`${label} 权限被拒绝：请在头显浏览器使用 HTTPS 地址，允许沉浸式 ${label} 后再次点击进入。`
           :name==='NotSupportedError'
-            ?'当前设备或浏览器不支持沉浸式 VR，请在头显浏览器打开此页面。'
+            ?`当前设备或浏览器不支持沉浸式 ${label}，请在头显浏览器打开此页面。`
             :name==='InvalidStateError'
-              ?'已有 VR 会话正在运行或启动，请先退出其它 VR 页面再试。'
-              :'无法进入 VR，请确认浏览器权限后重试。';
+              ?`已有 ${label} 会话正在运行或启动，请先退出其它 ${label} 页面再试。`
+              :`无法进入 ${label}，请确认浏览器权限后重试。`;
         this.failIfEntryLive(generation,message);
         return;
       }
@@ -167,14 +191,19 @@ export class XRSessionController {
         await safeEnd(session);
         return;
       }
+      if (ar && session.environmentBlendMode !== 'alpha-blend') {
+        await safeEnd(session);
+        this.failIfEntryLive(generation, '当前 AR 会话未提供透明透视，请使用 Quest 浏览器重试。');
+        return;
+      }
 
       let referenceSpace: XRReferenceSpace;
       try {
-        progress('初始化 VR 空间');
+        progress(`初始化 ${label} 空间`);
         referenceSpace = await session.requestReferenceSpace('local-floor');
       } catch {
         await safeEnd(session);
-        this.failIfEntryLive(generation, 'VR 空间初始化失败，请退出后重试。');
+        this.failIfEntryLive(generation, `${label} 空间初始化失败，请退出后重试。`);
         return;
       }
       if (!this.entryIsLive(generation)) {
@@ -182,15 +211,16 @@ export class XRSessionController {
         return;
       }
 
-      const context = this.createContext(generation, session, referenceSpace);
+      const context = this.createContext(generation, session, referenceSpace, ar);
       this.current = context;
       session.addEventListener('visibilitychange', context.visibilityListener);
       session.addEventListener('end', context.endListener);
 
       let startupFailed = false;
       try {
-        progress('初始化 VR 渲染');
-        await this.options.host.startXR(session, context.frameListener);
+        progress(`初始化 ${label} 渲染`);
+        if (ar) await this.options.host.startXR(session, context.frameListener, 'immersive-ar');
+        else await this.options.host.startXR(session, context.frameListener);
       } catch {
         startupFailed = true;
       } finally {
@@ -203,7 +233,7 @@ export class XRSessionController {
         if (!endedDuringStartup) await safeEnd(session);
         await this.finishSession(context, false);
         if (!endedDuringStartup) {
-          this.failIfEntryLive(generation, 'VR 渲染初始化失败，请退出后重试。');
+          this.failIfEntryLive(generation, `${label} 渲染初始化失败，请退出后重试。`);
         }
         return;
       }
@@ -211,7 +241,7 @@ export class XRSessionController {
         await this.finishSession(context, false);
         return;
       }
-      this.options.onStatus({state: 'active'});
+      this.options.onStatus({state: 'active', ...modeStatus});
     } finally {
       clearTimeout(startupTimer);
       this.enteringGeneration = null;
@@ -267,6 +297,7 @@ export class XRSessionController {
     generation: number,
     session: XRSession,
     referenceSpace: XRReferenceSpace,
+    ar: boolean,
   ): SessionContext {
     let settleActivation!: () => void;
     const activationSettled = new Promise<void>((resolve) => {
@@ -276,6 +307,7 @@ export class XRSessionController {
       generation,
       session,
       referenceSpace,
+      ar,
       sessionId: (this.options.createSessionId ?? createXRSessionId)(),
       activationSettled,
       settleActivation,
@@ -302,23 +334,43 @@ export class XRSessionController {
     if (!this.ownsLiveContext(context)) return;
     if (context.suspended || context.session.visibilityState !== 'visible') return;
     const pair = readControllers(frame, context.referenceSpace, context.session.inputSources);
-    const left=pair.left;
-    if(!left.trackingValid||!left.faceButtonsSupported||left.openButton&&left.closeButton){
-      context.clawReleasedSeen=false;this.options.onClawHold?.(0,nowMs);
-    }else{
-      if(!left.openButton&&!left.closeButton)context.clawReleasedSeen=true;
-      this.options.onClawHold?.(context.clawReleasedSeen?(left.openButton?-1:left.closeButton?1:0):0,nowMs);
-    }
     const viewerPose = frame.getViewerPose(context.referenceSpace);
     const headOrientation = viewerPose?.transform.orientation;
     const headQ: Quat | null = headOrientation
       ? [headOrientation.x, headOrientation.y, headOrientation.z, headOrientation.w]
       : null;
+    const head=viewerPose && headQ && !viewerPose.emulatedPosition ? {
+      p:[viewerPose.transform.position.x,viewerPose.transform.position.y,viewerPose.transform.position.z],q:headQ,
+    } satisfies Pose : null;
+    if (context.ar && (!head || !head.p.every(Number.isFinite) || !head.q.every(Number.isFinite)
+        || Math.abs(Math.hypot(...head.q)-1)>=1e-3)) {
+      const revoke = context.lastSample.trackingValid || context.clawReleasedSeen;
+      if (revoke) this.signalSafety(context);
+      else this.options.host.updateXRPresentation(invalidPresentationSample(), nowMs);
+      this.options.host.renderXR(nowMs);
+      if (revoke || nowMs-context.lastFrameMs>=FRAME_INTERVAL_MS) {
+        this.emitFrame(context, nowMs, invalidControllerSample(), 'visible', revoke, null, null);
+      }
+      return;
+    }
+    const left=pair.left;
+    const clawTracked = left.trackingValid&&left.faceButtonsSupported&&!(left.openButton&&left.closeButton)
+      &&(!context.ar||(pair.right.trackingValid&&!pair.right.stopButton));
+    if(!clawTracked)context.clawReleasedSeen=false;
+    else if(!left.openButton&&!left.closeButton)context.clawReleasedSeen=true;
+    const direction=clawTracked&&context.clawReleasedSeen?(left.openButton?-1:left.closeButton?1:0):0;
+    if(context.ar)this.options.onClawHold?.(direction,nowMs,clawTracked&&context.clawReleasedSeen);
+    else this.options.onClawHold?.(direction,nowMs);
+    if(this.options.usesAlignedWorkspace?.()&&context.workspaceYaw==null&&head){
+      context.workspaceYaw=graspSceneYaw(head.q);
+    }
     this.options.host.updateXRPresentation({
       left: pair.left,
       right: pair.right,
       headY: viewerPose?.transform.position.y ?? null,
       headQ,
+      ...(context.ar ? {arHead: head} : {}),
+      ...(context.workspaceYaw==null?{}:{workspaceYaw:context.workspaceYaw}),
     }, nowMs);
     this.options.host.renderXR(nowMs);
     const sample = pair.right;
@@ -326,16 +378,16 @@ export class XRSessionController {
       this.options.onDisarm();
       this.options.onLockReset();
       // Safety transitions must not disappear between transport samples.
-      this.emitFrame(context, nowMs, sample, 'visible', true, headQ);
+      this.emitFrame(context, nowMs, sample, 'visible', true, headQ, head);
       return;
     }
     if (!sample.grip && context.lastSample.grip) {
       // Preserve clutch release even if a new press arrives before 60 Hz output.
-      this.emitFrame(context, nowMs, sample, 'visible', true, headQ);
+      this.emitFrame(context, nowMs, sample, 'visible', true, headQ, head);
       return;
     }
     if (nowMs - context.lastFrameMs < FRAME_INTERVAL_MS) return;
-    this.emitFrame(context, nowMs, sample, 'visible', false, headQ);
+    this.emitFrame(context, nowMs, sample, 'visible', false, headQ, head);
   }
 
   private onVisibilityChange(context: SessionContext): void {
@@ -372,6 +424,7 @@ export class XRSessionController {
     visibility: VisibilityState,
     force = false,
     headQ: Quat | null = null,
+    head: Pose|null = null,
   ): void {
     if (!this.ownsLiveContext(context)) return;
     if (!force) context.lastFrameMs = nowMs;
@@ -397,7 +450,7 @@ export class XRSessionController {
       grip: sample.grip,
       trigger: sample.trigger,
       visibility,
-    }));
+    }),head,head?context.workspaceYaw:null);
 
     if (!sample.trackingValid || !sample.questFaceButtonsSupported) {
       resetFaceLatches(context);
@@ -407,6 +460,7 @@ export class XRSessionController {
     const armEdge = takeReleasedEdge(context.armLatch, sample.armButton);
     if (stopEdge) this.options.onStopOrResetRequest?.();
     else if (armEdge && !sample.grip) this.options.onArmRequest?.();
+    else this.options.onGraspButton?.(sample.thumbstickPressed===true);
   }
 
   private finishSession(
@@ -453,7 +507,8 @@ export class XRSessionController {
   }
 
   private signalSafety(context?: SessionContext): void {
-    this.options.onClawHold?.(0,this.now());
+    if(context?.ar)this.options.onClawHold?.(0,this.now(),false);
+    else this.options.onClawHold?.(0,this.now());
     if(context)context.clawReleasedSeen=false;
     this.lastConstraint = null;
     if (context) this.options.host.updateXRPresentation(invalidPresentationSample(), this.now());

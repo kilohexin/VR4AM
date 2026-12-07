@@ -6,7 +6,8 @@ export type JointVector = [number, number, number, number, number, number];
 
 export interface FinitePositionInputMessage {
  v:1;type:'finite_position_input';session_id:string;generation:number;seq:number;
- kind:'held'|'release';vector:Vec3;pitch?:number;spin?:number;hand_pose?:Pose|null;
+ kind:'held'|'release';vector:Vec3;pitch?:number;spin?:number;hand_pose?:Pose|null;grasp_pose?:'side'|'top'|null;
+ relative_sweep?:Vec3|null;
 }
 export interface FinitePositionStatus {
  policy:'finite_position_offline'|'finite_position_web'|'finite_position_docker';phase:'inactive'|'ready'|'planning'|'executing'|'draining'|'hold'|'fault';
@@ -16,10 +17,14 @@ export interface FinitePositionStatus {
  spin_enabled?:boolean;
  parallel_virtual_claw?:boolean;
  pose_follow_enabled?:boolean;
+ grasp_pose?:'side'|'top'|null;
+ arm_sweep?:boolean;
+ continuous_sweep?:boolean;
+ grip_xyz?:boolean;
  blocked_input_seq?:number|null;
 }
 export function isFinitePositionInputMessage(value:unknown):value is FinitePositionInputMessage {
- if(!isRecord(value)||!hasExactKeys(value,['v','type','session_id','generation','seq','kind','vector'],['pitch','spin','hand_pose']))return false;
+ if(!isRecord(value)||!hasExactKeys(value,['v','type','session_id','generation','seq','kind','vector'],['pitch','spin','hand_pose','grasp_pose','relative_sweep']))return false;
  return value.v===1&&value.type==='finite_position_input'&&typeof value.session_id==='string'
   &&value.session_id.length>0&&value.session_id.length<=128&&Number.isSafeInteger(value.generation)
   &&Number(value.generation)>=0&&Number.isSafeInteger(value.seq)&&Number(value.seq)>=0
@@ -27,13 +32,23 @@ export function isFinitePositionInputMessage(value:unknown):value is FinitePosit
   &&(!Object.hasOwn(value,'pitch')||(typeof value.pitch==='number'&&Number.isFinite(value.pitch)&&Math.abs(value.pitch)<=1))
   &&(!Object.hasOwn(value,'spin')||(typeof value.spin==='number'&&Number.isFinite(value.spin)&&Math.abs(value.spin)<=1))
   &&(value.hand_pose==null||(isPose(value.hand_pose)&&value.kind==='held'&&value.vector.every(x=>x===0)&&!value.pitch&&!value.spin))
+  &&(value.grasp_pose==null||((value.grasp_pose==='side'||value.grasp_pose==='top')
+    &&value.kind==='held'&&value.hand_pose==null&&value.vector.every(x=>x===0)&&!value.pitch&&!value.spin))
+  &&(value.relative_sweep==null||(isArmSweep(value.relative_sweep)&&value.kind==='held'&&value.hand_pose==null&&value.grasp_pose==null
+    &&value.vector.every(x=>x===0)&&!value.pitch
+    &&(!value.spin||(value.spin===1&&value.relative_sweep.every(x=>x===0)))))
   &&(value.kind!=='release'||(value.vector.every(x=>x===0)&&(!value.pitch||value.pitch===0)&&(!value.spin||value.spin===0)));
 }
+export function isArmSweep(value:unknown):value is Vec3 {
+ return isVec3(value)&&Math.abs(value[0])<=2*Math.PI&&Math.abs(value[1])<=1&&Math.abs(value[2])<=1;
+}
 export function isFinitePositionStatus(value:unknown):value is FinitePositionStatus {
- if(!isRecord(value)||!hasExactKeys(value,['policy','phase','generation','entered_steps','motion_id','reason','hardware_verified'],['vr_enabled','pitch_enabled','spin_enabled','blocked_input_seq','parallel_virtual_claw','pose_follow_enabled']))return false;
+ if(!isRecord(value)||!hasExactKeys(value,['policy','phase','generation','entered_steps','motion_id','reason','hardware_verified'],['vr_enabled','pitch_enabled','spin_enabled','blocked_input_seq','parallel_virtual_claw','pose_follow_enabled','grasp_pose','arm_sweep','continuous_sweep','grip_xyz']))return false;
+ const realSweep=value.policy==='finite_position_web'&&value.arm_sweep===true&&value.vr_enabled===true;
  return ['finite_position_offline','finite_position_web','finite_position_docker'].includes(String(value.policy))&&['inactive','ready','planning','executing','draining','hold','fault'].includes(String(value.phase))
   &&Number.isSafeInteger(value.generation)&&Number(value.generation)>=0&&Number.isSafeInteger(value.entered_steps)
-  &&Number(value.entered_steps)>=0&&(value.policy==='finite_position_docker'||Number(value.entered_steps)<=10)&&value.hardware_verified===false
+  &&Number(value.entered_steps)>=0&&(value.policy==='finite_position_docker'||Number(value.entered_steps)<=10
+    ||(realSweep&&value.continuous_sweep===true))&&value.hardware_verified===false
   &&(value.motion_id===null||(Number.isSafeInteger(value.motion_id)&&Number(value.motion_id)>0))
   &&(value.reason===null||typeof value.reason==='string')
   &&(!Object.hasOwn(value,'vr_enabled')||typeof value.vr_enabled==='boolean')
@@ -41,6 +56,10 @@ export function isFinitePositionStatus(value:unknown):value is FinitePositionSta
   &&(!Object.hasOwn(value,'spin_enabled')||typeof value.spin_enabled==='boolean')
   &&(!Object.hasOwn(value,'parallel_virtual_claw')||typeof value.parallel_virtual_claw==='boolean')
   &&(!Object.hasOwn(value,'pose_follow_enabled')||typeof value.pose_follow_enabled==='boolean')
+  &&(value.grasp_pose==null||value.grasp_pose==='side'||value.grasp_pose==='top')
+  &&(!Object.hasOwn(value,'arm_sweep')||typeof value.arm_sweep==='boolean')
+  &&(!Object.hasOwn(value,'continuous_sweep')||value.continuous_sweep===false||(realSweep&&value.continuous_sweep===true))
+  &&(!Object.hasOwn(value,'grip_xyz')||typeof value.grip_xyz==='boolean')
   &&(!Object.hasOwn(value,'blocked_input_seq')||value.blocked_input_seq===null
     ||(Number.isSafeInteger(value.blocked_input_seq)&&Number(value.blocked_input_seq)>=0));
 }
@@ -108,6 +127,7 @@ export interface RobotStateMessage {
   v: typeof PROTOCOL_VERSION;
   type: 'robot_state';
   server_mono_ns: number;
+  robot_sample_mono_ns?: number | null;
   ack_seq?: number | null;
   mode: TeleopMode;
   robot_state: BackendState;
@@ -124,6 +144,14 @@ export interface RobotStateMessage {
   preflight_reason?: string | null;
   translation_scale?: number | null;
   target_control?: TargetControlStatus | null;
+}
+
+export function supportsArmSweepAR(state: RobotStateMessage | null | undefined): boolean {
+  const finite = state?.finite_position;
+  if (finite?.arm_sweep !== true || finite.vr_enabled !== true) return false;
+  return (state?.backend === 'LEBAI_DOCKER' && finite.policy === 'finite_position_docker')
+    || (state?.backend === 'LEBAI' && state.real_robot_mode === 'control'
+      && finite.policy === 'finite_position_web');
 }
 
 export type DiagnosticPayloadValue =
@@ -715,7 +743,7 @@ export function isRobotStateMessage(value: unknown): value is RobotStateMessage 
       value,
       ['v', 'type', 'server_mono_ns', 'mode', 'robot_state', 'actual_tcp', 'actual_q', 'gripper'],
       [
-        'ack_seq', 'sample_age_ms', 'fault', 'constraint', 'recovery_phase', 'backend',
+        'ack_seq', 'sample_age_ms', 'robot_sample_mono_ns', 'fault', 'constraint', 'recovery_phase', 'backend',
         'real_robot_mode', 'preflight_ready', 'preflight_reason',
         'translation_scale', 'target_control', 'manual_input_ready', 'preparation_required', 'preparation_unlocked','finite_position',
       ],
@@ -741,6 +769,8 @@ export function isRobotStateMessage(value: unknown): value is RobotStateMessage 
   if (Object.hasOwn(value,'manual_input_ready') && typeof value.manual_input_ready!=='boolean') return false;
 
   if (Object.hasOwn(value, 'ack_seq') && !isNullableNonNegativeInteger(value.ack_seq)) return false;
+  if (Object.hasOwn(value, 'robot_sample_mono_ns') && (!isNullableNonNegativeInteger(value.robot_sample_mono_ns)
+      || (value.robot_sample_mono_ns !== null && Number(value.robot_sample_mono_ns)>value.server_mono_ns))) return false;
   if (
     Object.hasOwn(value, 'sample_age_ms') &&
     !isNullableNonNegativeNumber(value.sample_age_ms)

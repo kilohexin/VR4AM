@@ -70,6 +70,7 @@ export class TeleopSocket {
     private readonly onSimulationScaleResult: (message: SimulationScaleResultMessage) => void = () => {},
     private readonly onGripperResult: (message: GripperResultMessage) => void = () => {},
     private readonly onDisarmAck: (message: DisarmAckMessage) => void = () => {},
+    private readonly autoReconnect = true,
   ) {}
 
   connect(): void {
@@ -137,14 +138,18 @@ export class TeleopSocket {
     } catch {
       this.socket = null;
       this.onConnectionChange({state: 'unreachable'});
-      this.onConnectionChange({state: 'reconnecting'});
-      this.scheduleReconnect(generation);
+      if (this.autoReconnect) {
+        this.onConnectionChange({state: 'reconnecting'});
+        this.scheduleReconnect(generation);
+      }
       return;
     }
     this.socket = socket;
+    let opened = false;
 
     socket.onopen = () => {
       if (!this.isCurrent(socket, generation)) return;
+      opened = true;
       this.occupied = false;
       this.onConnectionChange({state: 'connected'});
       this.sendControl({
@@ -187,10 +192,10 @@ export class TeleopSocket {
       if (!this.isCurrent(socket, generation)) return;
       this.socket = null;
       if (!this.occupied) {
-        this.onConnectionChange({state: 'disconnected'});
-        this.onConnectionChange({state: 'reconnecting'});
+        this.onConnectionChange({state: opened || this.autoReconnect ? 'disconnected' : 'unreachable'});
+        if (this.autoReconnect) this.onConnectionChange({state: 'reconnecting'});
       }
-      this.scheduleReconnect(generation);
+      if (this.autoReconnect) this.scheduleReconnect(generation);
     };
   }
 

@@ -262,7 +262,7 @@ async def test_revocation_at_prepare_phase_before_native_entry_has_zero_writes()
     assert not r['complete'] and not c.write_calls
 
 
-async def test_reported_overspeed_after_arrival_is_not_success_or_retry():
+async def test_reported_overspeed_is_recorded_without_rejecting_the_standalone_return():
     data=fixture();c=data[2];read=c.get_kin_data
     async def overspeed():
         value=await read()
@@ -272,7 +272,9 @@ async def test_reported_overspeed_after_arrival_is_not_success_or_retry():
         return value
     c.get_kin_data=overspeed
     r,c,_=await run(data)
-    assert not r['complete'] and r['speed_audit']['status']=='exceeded'
+    assert r['complete'] and r['post_preflight_ready'] and r['tail_complete']
+    assert r['speed_audit']['status']=='exceeded'
+    assert r['speed_audit']['physical_speed_verified'] is False
     assert r['movej_entries']==1 and r['stop_entries']==0
     assert [x[0] for x in c.write_calls]==['movej']
 

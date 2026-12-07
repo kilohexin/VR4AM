@@ -34,7 +34,7 @@ function inputSource(input: {grip?: boolean; trigger?: number; a?: boolean; b?: 
     gamepad: {buttons}} as unknown as XRInputSource;
 }
 
-function setup(finiteMode=false) {
+function setup(finiteMode=false, ar=false) {
   document.body.innerHTML = '<div id="panel"></div>';
   const wire = new MemorySocket();
   let panel: ArmPanel;
@@ -57,6 +57,7 @@ function setup(finiteMode=false) {
   panel = new ArmPanel(document.querySelector('#panel')!, (message) => socket.sendControl(message));
   const session = Object.assign(new EventTarget(), {
     visibilityState: 'visible', inputSources: [] as XRInputSource[],
+    environmentBlendMode: ar ? 'alpha-blend' : 'opaque',
     requestReferenceSpace: async () => ({} as XRReferenceSpace),
     end: async () => { session.dispatchEvent(new Event('end')); },
   });
@@ -72,7 +73,7 @@ function setup(finiteMode=false) {
   const controller = new XRSessionController({
     xr: {isSessionSupported: async () => true, requestSession: async () => session} as unknown as XRSystem,
     host, createSessionId: () => scenario.session_id, now: () => now,
-    onFrame: (frame) => {if(finiteMode){finite.apply(frame);frame=finiteXRTransportFrame(frame);}forwardTeleopFrame(frame, 'xr', false, (message) => socket.sendFrame(message));},
+    onFrame: (frame,head) => {if(finiteMode){finite.apply(frame,head);frame=finiteXRTransportFrame(frame);}forwardTeleopFrame(frame, 'xr', false, (message) => socket.sendFrame(message));},
     onController: (state) => { if (state.tracking) panel.observeGrip(state.grip); },
     onArmRequest: () => { panel.requestXRPrimaryAction(); },
     onStopOrResetRequest: () => { panel.requestStopOrReset('xr'); },
@@ -85,7 +86,9 @@ function setup(finiteMode=false) {
     session.inputSources = [inputSource(input)];
     loop?.(at, {getPose: () => tracking ? {transform: {
       position: {x:p[0],y:p[1],z:p[2]}, orientation: {x: 0, y: 0, z: 0, w: 1},
-    }} : null, getViewerPose: () => null} as unknown as XRFrame);
+    }} : null, getViewerPose: () => ar ? {transform:{
+      position: {x:0,y:1.6,z:0}, orientation: {x:0,y:0,z:0,w:1},
+    }} : null} as unknown as XRFrame);
   }
   function feedback(mode: RobotStateMessage['mode'], fault: string | null = null,
     extra: Partial<RobotStateMessage> = {}) {
@@ -96,6 +99,35 @@ function setup(finiteMode=false) {
 }
 
 afterEach(() => vi.restoreAllMocks());
+
+it.each(['LEBAI_DOCKER','LEBAI'] as const)('keeps %s sweep and release wire semantics in AR', async (backend) => {
+  const r=setup(true,true);
+  const sent=()=>r.wire.sent.map(value=>JSON.parse(value));
+  const intents=()=>sent().filter(message=>message.type==='finite_position_input');
+  const disarms=()=>sent().filter(message=>message.type==='disarm');
+  try {
+    r.socket.connect();r.wire.open();await r.controller.enterAR();
+    const docker=backend==='LEBAI_DOCKER';
+    r.feedback('ARMED',null,{backend,real_robot_mode:docker?null:'control',manual_input_ready:true,
+      finite_position:{policy:docker?'finite_position_docker':'finite_position_web',phase:'ready',generation:1,entered_steps:0,
+        motion_id:null,reason:null,hardware_verified:false,vr_enabled:true,arm_sweep:true,
+        grasp_pose:docker?'side':null,parallel_virtual_claw:docker}});
+    r.emit(20,{},true,[0,1.2,-.45]);
+    r.emit(40,{grip:true},true,[0,1.2,-.45]);
+    expect(intents().at(-1)).toMatchObject({kind:'held',relative_sweep:[0,0,0]});
+    r.emit(60,{grip:true},true,[-.08,1.23,-.45]);
+    const [turn,extension,lift]=intents().at(-1).relative_sweep;
+    expect(turn).toBeGreaterThan(0);
+    expect(extension).toBeGreaterThan(0);
+    expect(lift).toBeCloseTo(.03);
+    const stopCount=disarms().length;
+    r.emit(80,{});
+    expect(intents().at(-1)).toMatchObject({kind:'release'});
+    expect(disarms()).toHaveLength(stopCount);
+    await r.controller.exitVR();
+    expect(disarms()).toHaveLength(stopCount+1);
+  } finally {await r.controller.dispose();r.socket.close();}
+});
 
 it('routes real XR Grip motion through finite intents, preserving normal release and B stop',async()=>{
  const r=setup(true);const sent=()=>r.wire.sent.map(v=>JSON.parse(v));

@@ -55,7 +55,7 @@ def verify_sdk_source():
     spec = importlib.machinery.PathFinder.find_spec('lebai_sdk', sys.path)
     extension = importlib.machinery.PathFinder.find_spec('lebai_sdk.lebai_sdk', [str(package)])
     if (spec is None or spec.origin is None or Path(spec.origin).resolve() != package / '__init__.py'
-            or list(spec.submodule_search_locations or ()) != [str(package)]
+            or [Path(location).resolve() for location in (spec.submodule_search_locations or ())] != [package]
             or extension is None or extension.origin is None
             or Path(extension.origin).resolve() != package / 'lebai_sdk.pyd'
             or not isinstance(extension.loader, importlib.machinery.ExtensionFileLoader)):

@@ -3,6 +3,8 @@ from dataclasses import dataclass
 import math
 
 MAX_STEP_M=.002
+REAL_SWEEP_MAX_STEPS=7
+REAL_SWEEP_ESTIMATED_DURATION_S=3.5
 MAX_PITCH_STEP_RAD=math.radians(.5)
 MAX_PITCH_RANGE_RAD=math.radians(20.)
 POSITION_PLANNING_BOUNDARIES=frozenset({'position_workspace','position_joint_limit',
@@ -13,6 +15,8 @@ MIN_PROGRESS_M=.001
 MAX_ENDPOINT_ERROR_M=.0005
 JOINT_ENDPOINT_TOLERANCE_RAD=math.radians(.1)
 INPUT_NS=100_000_000
+# Transport bounds on the hand offset. The simulator applies its own narrower workspace.
+SWEEP_INPUT_LIMITS=(2*math.pi,1.,1.)
 PLAN_NS=1_000_000_000
 SESSION_NS=10_000_000_000
 STEP_NS=2_000_000_000
@@ -84,6 +88,8 @@ class PositionIntent:
     pitch: float=0.
     spin: float=0.
     hand_pose: object=None
+    grasp_pose: str|None=None
+    sweep: tuple|None=None
 
     def __post_init__(self):
         if type(self.session_id) is not str or not 1<=len(self.session_id)<=128:
@@ -108,7 +114,18 @@ class PositionIntent:
         object.__setattr__(self,'vector',v)
         object.__setattr__(self,'pitch',pitch)
         object.__setattr__(self,'spin',spin)
-        if not length and not pitch and not spin and self.hand_pose is None:object.__setattr__(self,'kind','release')
+        if self.grasp_pose is not None and (self.grasp_pose not in ('side','top') or self.kind!='held'
+                or self.hand_pose is not None or length or pitch or spin):
+            raise ValueError('position_grasp_mixed_input')
+        if self.sweep is not None:
+            sweep=vector(self.sweep,3)
+            if (self.kind!='held' or self.hand_pose is not None or self.grasp_pose is not None
+                    or any(self.vector) or self.pitch or (spin and (spin!=1 or any(sweep)))
+                    or any(abs(x)>limit for x,limit in zip(sweep,SWEEP_INPUT_LIMITS))):
+                raise ValueError('position_sweep_invalid')
+            object.__setattr__(self,'sweep',sweep)
+        elif not length and not pitch and not spin and self.hand_pose is None and self.grasp_pose is None:
+            object.__setattr__(self,'kind','release')
 
 
 @dataclass(frozen=True)

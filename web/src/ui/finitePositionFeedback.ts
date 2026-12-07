@@ -19,6 +19,7 @@ export function finiteHoldTitle(status:FinitePositionStatus|null|undefined):stri
 function holdTitle(status:FinitePositionStatus|null|undefined):string|null {
  if(status?.phase!=='hold')return null;
  switch(status.reason){
+  case 'position_sweep_step_complete':return '本次握持已完成一步';
   case 'pvat_gesture_complete':return '本次连续控制已结束，请松开 Grip 后重新握持';
   case 'pvat_reference_boundary':return '本段运动范围已到，请松开 Grip 后重新握持';
   case 'pvat_workspace_boundary':return '工作区边界，请松开 Grip 后反向调整';

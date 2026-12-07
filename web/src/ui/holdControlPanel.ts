@@ -91,7 +91,7 @@ export class HoldControlPanel {
     this.stick.setAttribute('aria-label',this.positionCandidate?'平面摇杆：拖动控制左右前后，松开后完成当前小步':'平面摇杆：拖动控制左右前后，松开停止');
     this.state = state;
     this.receivedAt = receivedAt;
-    this.enabled = available && state !== null && state.manual_input_ready === true && !state.fault
+    this.enabled = available && !this.realArmSweep() && state !== null && state.manual_input_ready === true && !state.fault
       && !state.recovery_phase && ['ARMED', 'ACTIVE', 'HOLD'].includes(state.mode)
       && ['IDLE', 'MOVING'].includes(state.robot_state);
     if (!this.enabled) {
@@ -205,6 +205,10 @@ export class HoldControlPanel {
   private motionHeld(): boolean {return this.action !== null && this.action !== 'open' && this.action !== 'close'
     && (this.action !== 'joystick' || Math.hypot(this.xy.x, this.xy.y) > 0);}
   private clawReady(): boolean {return this.fresh(100) && this.state?.robot_state === 'IDLE' && this.state.mode !== 'ACTIVE';}
+  private realArmSweep(): boolean {
+    return this.state?.backend==='LEBAI'&&this.state.finite_position?.policy==='finite_position_web'
+      &&this.state.finite_position.arm_sweep===true;
+  }
   private refresh(): void {
     const boundary=this.positionCandidate?finiteHoldTitle(this.state?.finite_position):null;
     const finiteBusy=this.positionCandidate&&['planning','executing','draining'].includes(this.state?.finite_position?.phase??'');
@@ -233,6 +237,7 @@ export class HoldControlPanel {
       : this.state.recovery_phase==='stopping'?'正在确认停止，暂不可操纵'
       : this.state.recovery_phase==='homing'?'正在前往准备位，暂不可操纵'
       : this.state.recovery_phase==='stabilizing'?'正在确认到位，完成后即可操纵'
+      : this.realArmSweep()?'真机半圆模式 · 在头显中按住右 Grip 操作'
       : !this.enabled ? startupBlocked
       ?'当前 TCP 超出操作区，请先核对保存的准备位；不会自动回位'
       : this.state.preparation_required&&this.state.preparation_unlocked?'已解锁，请点击“进入准备姿态”'

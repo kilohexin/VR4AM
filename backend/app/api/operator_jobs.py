@@ -40,6 +40,10 @@ class OperatorJobs:
             self._claw['current'] = False
 
     async def gripper(self, message):
+        backend = getattr(self.control, 'backend', None)
+        record_request = getattr(backend, 'record_gripper_request', None)
+        if callable(record_request):
+            record_request(message.request_id, message.value)
         reason = ('duplicate_request' if message.request_id in self._seen else
                   'automation_active' if not self.allowed() else
                   'request_busy' if self._claw is not None or self._arm is not None else
@@ -57,10 +61,14 @@ class OperatorJobs:
                 current = lambda: self.open and self.allowed() and self._claw is holder and holder['current']
                 if current():
                     try:
-                        await self.control.command_gripper(message.value,is_current=current)
+                        if callable(record_request):
+                            await self.control.command_gripper(message.value,is_current=current,
+                                request_id=message.request_id)
+                        else:
+                            await self.control.command_gripper(message.value,is_current=current)
                         accepted=True
                         reason=('virtual_target_accepted_not_physical_grasp'
-                            if getattr(self.control.backend,'gripper_provider',None)=='local_virtual'
+                            if getattr(getattr(self.control,'backend',None),'gripper_provider',None)=='local_virtual'
                             else 'sdk_returned_not_physical_completion')
                     except BackendCommandError as error:
                         await self.control._enter_fault(str(error))
@@ -120,8 +128,12 @@ class OperatorJobs:
     async def close(self):
         self.open = False
         self.cancel_gripper()
+        revoke_receipt = getattr(getattr(self.control,'backend',None),'close_gripper_receipt_owner',None)
+        if self._claw is not None and callable(revoke_receipt):
+            # Receipt-owned real claw calls have no elapsed cutoff. The
+            # adapter distinguishes an unresolved call from an already returned one.
+            revoke_receipt()
         if self._arm is not None:
             self._arm.cancel()
-        # Do not abandon a native claw call that may already have entered.
-        # Its original adapter timeout/unknown-result ownership still applies.
+        # Join legacy claw calls within their adapter-owned bounds.
         await self.join()

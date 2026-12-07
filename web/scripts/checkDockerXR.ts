@@ -1,12 +1,27 @@
 // Explicit Docker-only acceptance client. Close other control pages before running.
 import {FinitePositionInput} from '../src/ui/finitePositionInput';
 import {FiniteXRInput,finiteXRTransportFrame,relativeToolPitch,relativeToolSpin} from '../src/xr/finiteInput';
+import {graspSceneYaw} from '../src/xr/graspSceneYaw';
+import {constants,setPriority} from 'node:os';
 
 const port=process.argv[2]??'8773';
 if(!/^\d{4,5}$/.test(port)||Number(port)<1024||Number(port)>65535)throw Error('invalid_local_port');
 const origin=`http://127.0.0.1:${port}`;
 const admitted=await(await fetch(origin+'/simulation/status')).json() as any;
-if(admitted.runtime!=='LEBAI_DOCKER'||admitted.sdk_target!=='127.0.0.1:3030'||admitted.joint_speed_cap_radps!==.6)throw Error('wrong_simulator');
+const fixedGrasp=process.argv.includes('--fixed-grasp');
+const sweepOnly=process.argv.includes('--top-sweep');
+const reversal=process.argv.includes('--grasp-reversal');
+const cartesian=process.argv.includes('--grasp-cartesian');
+const armSweep=process.argv.includes('--arm-sweep');
+const gripXYZ=process.argv.includes('--grip-xyz');
+if((sweepOnly||reversal||armSweep||gripXYZ)&&process.platform==='win32')setPriority(constants.priority.PRIORITY_ABOVE_NORMAL);
+if(armSweep&&(!fixedGrasp||admitted.arm_sweep_vr!==true))throw Error('wrong_arm_sweep_profile');
+if(gripXYZ&&(!fixedGrasp||admitted.grip_xyz_vr!==true))throw Error('wrong_grip_xyz_profile');
+const xyzYaw=gripXYZ?graspSceneYaw([0,0,0,1]):undefined;
+if(admitted.runtime!=='LEBAI_DOCKER'||admitted.joint_speed_cap_radps!==.6
+  ||(fixedGrasp
+    ?admitted.sdk_target!=='127.0.0.1:13030'||admitted.isolated_test!==true||admitted.fixed_grasp_vr!==true
+    :admitted.sdk_target!=='127.0.0.1:3030'))throw Error('wrong_simulator');
 const ws=new WebSocket(`ws://127.0.0.1:${port}/ws/v1/teleop`);
 let state:any=null,generation=-1,seq=0,timer:any=null,closed=false;
 let continuous=false;
@@ -62,6 +77,426 @@ async function prepare(id:string){
  console.log('PASS',id,'prepare');
 }
 async function status(){return await(await fetch(origin+'/simulation/status')).json() as any;}
+
+async function checkAccelerationAB(){
+ const baseline=await status();
+ const acceleration=baseline.arm_sweep_acceleration_radps2;
+ if(![.10,.20,.30,.60,5,9.42].includes(acceleration))throw Error('missing_sweep_acceleration');
+ const profile=await(await fetch(origin+'/simulation/sweep-settings')).json();
+ if(profile.motion_scale!==1||profile.acceleration_radps2!==acceleration
+    ||profile.joint_speed_radps!==baseline.arm_sweep_joint_speed_radps)throw Error('unexpected_ab_profile');
+ console.log('AB_PROFILE',JSON.stringify({acceleration,jointSpeed:profile.joint_speed_radps,motionScale:profile.motion_scale,
+  alignedFeedback:baseline.arm_sweep_aligned_feedback===true,sidewaysLeadMm:baseline.arm_sweep_sideways_lead_mm}));
+ // Replay the same mapped XR samples to compare controller behavior without
+ // letting independent synthetic render-frame gaps reset either trial.
+ directInput=true;
+ type Point=[number,number,number,number]; // 20 ms frame, yaw, extension, height
+ const radius=(s:any)=>Math.hypot(...s.actual_tcp.p.slice(0,2));
+ const capture=()=>({at:performance.now(),q:state.actual_q[0],p:[...state.actual_tcp.p],radius:radius(state)});
+ const round=(n:number)=>Math.round(n*1000)/1000;
+ async function play(label:string,points:Point[]){
+  await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE',label+'_ready');
+  hand.p=[0,1.2,-.45];hand.grip=false;await sleep(200);
+  const start=capture(),observed:Array<ReturnType<typeof capture>&{frame:number;yaw:number}>=[];
+  let n=0,segment=0,lastSample=-1;
+  const last=points.at(-1)![0];
+  hand.grip=true;
+  liveHand=()=>{
+   const frame=Math.min(n,last);
+   while(segment+1<points.length-1&&frame>points[segment+1][0])segment++;
+   const a=points[segment],b=points[segment+1];
+   const f=(frame-a[0])/(b[0]-a[0]);
+   const [yaw,extension,lift]=a.slice(1).map((x,i)=>x+(b[i+1]-x)*f);
+   const reach=.45+extension;
+   hand.p=[reach*Math.sin(yaw),1.2+lift,-reach*Math.cos(yaw)];
+   input.offerSweep([-yaw,extension,lift]);
+   if(state.robot_sample_mono_ns!==lastSample){
+    lastSample=state.robot_sample_mono_ns;
+    observed.push({...capture(),frame,yaw});
+   }
+   n++;
+  };
+  await wait(()=>n>last,label+'_playback',(last+1)*30+4000);
+  liveHand=null;
+  const released=capture();
+  hand.grip=false;
+  input.release();
+  await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE',label+'_settle',7500);
+  const settled=capture();
+  const steps=state.finite_position.entered_steps;
+  await sleep(250);
+  if(state.finite_position.entered_steps!==steps||Math.hypot(...settled.p.map((x,i)=>x-state.actual_tcp.p[i]))>.001)
+   throw Error(label+'_release_appended_motion');
+  const residual=1000*Math.hypot(...settled.p.map((x,i)=>x-released.p[i]));
+  return {start,observed,released,settled,residual};
+ }
+ const reversalFrame=156;
+ const track=await play('ab_reverse',[[0,0,0,0],[13,0,0,0],[116,-.5,0,0],
+  [reversalFrame,-.5,0,0],[226,-.10,0,0],[235,-.10,0,0]]);
+ const errors=track.observed.filter(p=>p.frame>=25&&p.frame<reversalFrame)
+  .map(p=>Math.abs(p.q-track.start.q+p.yaw)*180/Math.PI).sort((a,b)=>a-b);
+ const reverse=track.observed.find(p=>p.frame>=reversalFrame);
+ let peak=reverse?.q??0;
+ const response=track.observed.find(p=>{
+  if(p.frame<reversalFrame)return false;
+  peak=Math.max(peak,p.q);
+  return peak-p.q>=.004;
+ });
+ if(!reverse||!response||!errors.length)throw Error('ab_reverse_no_response');
+ console.log('AB_TRACK',JSON.stringify({acceleration,trackMedianDeg:round(errors[Math.floor(errors.length/2)]),
+  reverseResponseMs:round(response.at-reverse.at),releaseTravelMm:round(track.residual),
+  releaseToStableMs:round(track.settled.at-track.released.at)}));
+
+ const slideStart=390,retreatStart=567;
+ const edge=await play('ab_edge',[[0,0,0,0],[13,0,0,0],[183,-.40,.052,-.12],
+  [slideStart,-.40,.052,-.12],[515,-.15,.012,-.136],[retreatStart,-.15,.012,-.136],
+  [650,-.15,.012,-.102],[792,-.15,.012,-.102]]);
+ const beforeSlide=edge.observed.find(p=>p.frame>=slideStart)!;
+ const afterSlide=edge.observed.find(p=>p.frame>=retreatStart)!;
+ const lowest=Math.min(...edge.observed.map(p=>p.p[2]));
+ const nominalFloor=edge.start.p[2]-.100;
+ const down=1000*(nominalFloor-lowest);
+ const slideMm=1000*(beforeSlide.radius-afterSlide.radius);
+ const slideDeg=(beforeSlide.q-afterSlide.q)*180/Math.PI;
+ const retreatMm=1000*(edge.settled.p[2]-afterSlide.p[2]);
+ console.log('AB_EDGE',JSON.stringify({acceleration,floorOvershootMm:round(Math.max(0,down)),
+  slideMm:round(slideMm),slideDeg:round(slideDeg),retreatMm:round(retreatMm),releaseTravelMm:round(edge.residual)}));
+ if(down>6||lowest>nominalFloor+.006||slideMm<20||slideDeg<5||retreatMm<15||timing.inputRejections)
+  throw Error('ab_edge_acceptance_failed');
+ if(track.residual>22||edge.residual>22)
+  throw Error('ab_release_residual_mm:'+round(Math.max(track.residual,edge.residual)));
+}
+
+async function checkGripXYZ(){
+ for(const pose of ['side','top']){
+  if(pose==='top'){
+   xr.graspButton(false);xr.graspButton(true);
+   await wait(()=>state.finite_position.grasp_pose==='top'&&state.finite_position.phase==='ready','xyz_top_preset',28000);
+  }
+  const center=[...state.actual_tcp.p];
+  const before=state.finite_position.entered_steps;
+  const anchor=[.15,1.2,-.38];
+  hand.p=[...anchor];await sleep(150);hand.grip=true;await sleep(260);
+  if(state.finite_position.entered_steps!==before)throw Error('grip_press_caused_motion');
+  const go=async(offset:number[],label:string)=>{
+   const target=anchor.map((x,i)=>x+offset[i]);
+   const expected=[center[0]+offset[2],center[1]+offset[0],center[2]+offset[1]];
+   liveHand=dt=>{
+    const error=target.map((x,i)=>x-hand.p[i]);
+    const ratio=Math.min(1,.065*dt/Math.max(1e-9,Math.hypot(...error)));
+    hand.p=hand.p.map((x,i)=>x+error[i]*ratio);
+   };
+   await wait(()=>Math.hypot(...hand.p.map((x,i)=>x-target[i]))<1e-6&&
+    Math.hypot(...state.actual_tcp.p.map((x:number,i:number)=>x-expected[i]))<.0025,label,9500);
+   liveHand=null;
+  };
+  await go([0,.036,0],pose+'_raise');
+  await go([0,-.036,0],pose+'_lower');
+  await go([0,0,0],pose+'_center');
+  await go([.028,0,0],pose+'_right');
+  await go([.028,0,-.008],pose+'_forward');
+  await go([0,0,0],pose+'_return');
+  hand.grip=false;
+  await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE','xyz_release_hold');
+  const steps=state.finite_position.entered_steps;
+  const held=[...state.actual_tcp.p];
+  hand.p=[.3,1.35,-.25];await sleep(260);
+  hand.grip=true;await sleep(260);
+  if(state.finite_position.entered_steps!==steps||Math.hypot(...state.actual_tcp.p.map((x:number,i:number)=>x-held[i]))>.001)
+   throw Error('xyz_regrip_jump');
+  hand.grip=false;
+  await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE','xyz_regrip_release');
+  console.log('PASS',pose,'lift/lower 72mm span, right, forward, stationary regrip');
+ }
+ xr.holdClaw(0,performance.now());
+ const opening=state.gripper;
+ liveHand=()=>xr.holdClaw(opening>.5?-1:1,performance.now());
+ await wait(()=>Math.abs(state.gripper-opening)>.15,'xyz_virtual_claw');
+ liveHand=null;xr.holdClaw(0,performance.now());
+ await wait(()=>pendingClaws.size===0,'xyz_claw_released');
+ if(timing.inputRejections)throw Error('grip_xyz_input_rejected:'+timing.inputRejections);
+}
+
+async function checkArmSweep(){
+ const reach=.45, handHeight=1.2;
+ const initial=[...state.actual_tcp.p];
+ const radius=Math.hypot(initial[0],initial[1]);
+ const rad=(degrees:number)=>degrees*Math.PI/180;
+ let handYaw=0,extension=0,lift=0;
+ const handAt=()=>[(reach+extension)*Math.sin(handYaw),handHeight+lift,-(reach+extension)*Math.cos(handYaw)];
+ const approach=(current:number,goal:number,max:number)=>current+Math.sign(goal-current)*Math.min(Math.abs(goal-current),max);
+ const go=async(mark:string,handGoal:number[],tcpGoal:number[],mixed=false)=>{
+  const [yaw,extend,rise]=handGoal;
+  const [turn,radial,height]=tcpGoal;
+  const x=-Math.sqrt((radius+radial)**2-initial[1]**2),y=initial[1];
+  const expected=[x*Math.cos(turn)-y*Math.sin(turn),x*Math.sin(turn)+y*Math.cos(turn),initial[2]+height];
+  let previous=state;
+  let simultaneous=false;
+  liveHand=dt=>{
+   handYaw=approach(handYaw,yaw,dt*.55);
+   extension=approach(extension,extend,dt*.025);
+   lift=approach(lift,rise,dt*.025);
+   hand.p=handAt();
+   if(state.robot_sample_mono_ns!==previous.robot_sample_mono_ns){
+    const p=state.actual_tcp.p;
+    const before=previous.actual_tcp.p;
+    if(state.actual_q[0]-previous.actual_q[0]>rad(.03)&&p[2]-before[2]>.0001
+       &&Math.hypot(...p.slice(0,2))-Math.hypot(...before.slice(0,2))>.0001
+       &&Math.abs(handYaw-yaw)>rad(5))simultaneous=true;
+    previous=state;
+   }
+  };
+  await wait(()=>Math.abs(handYaw-yaw)<1e-6&&Math.abs(extension-extend)<1e-6&&Math.abs(lift-rise)<1e-6
+   &&Math.hypot(...state.actual_tcp.p.map((v:number,i:number)=>v-expected[i]))<.004,mark,60000);
+  liveHand=null;
+  if(Math.abs(state.actual_q[0]-turn)>.025)throw Error(mark+':joint_1_wrong');
+  if(mixed&&!simultaneous)throw Error(mark+':no_combined_motion_during_sweep');
+  console.log('PASS',mark,JSON.stringify({joint1Deg:state.actual_q[0]*180/Math.PI,
+   radialMm:1000*(Math.hypot(...state.actual_tcp.p.slice(0,2))-radius),
+   heightMm:1000*(state.actual_tcp.p[2]-initial[2])}));
+ };
+ for(const pose of ['side','top']){
+  if(pose==='top'){
+   xr.graspButton(false);xr.graspButton(true);
+   await wait(()=>state.finite_position.grasp_pose==='top'&&state.finite_position.phase==='ready','sweep_top_preset',28000);
+  }
+  const wristOnly=process.argv.includes('--wrist-only');
+  handYaw=0;extension=0;lift=0;hand.grip=false;hand.p=handAt();
+  if(!wristOnly){
+   handYaw=0;extension=0;lift=0;hand.p=handAt();await sleep(150);hand.grip=true;
+   await sleep(200);
+   await go(pose+'_sweep_extend_raise',[rad(-110),.02,.025],[rad(90),.02,.025],true);
+   await go(pose+'_slide_at_yaw_edge',[rad(-125),-.165,.16],[rad(90),-.13,.13]);
+   await go(pose+'_retreat_while_hand_still_past_edges',[rad(-110),-.155,.15],[rad(75),-.12,.12]);
+   await go(pose+'_opposite_edge',[rad(55),-.035,.03],[rad(-90),0,0]);
+   hand.grip=false;
+   await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE','sweep_release_hold');
+   const steps=state.finite_position.entered_steps;
+   const held=[...state.actual_tcp.p];
+   handYaw=rad(25);hand.p=handAt();await sleep(250);hand.grip=true;await sleep(350);
+   if(state.finite_position.entered_steps!==steps||Math.hypot(...state.actual_tcp.p.map((v:number,i:number)=>v-held[i]))>.001)
+    throw Error('sweep_regrip_jump');
+   console.log('PASS',pose,'stationary noncenter regrip');
+   await go(pose+'_return_center_after_regrip',[rad(-65),-.035,.03],[0,0,0]);
+   const reachOut=pose==='side'?.055:.03;
+   await go(pose+'_wider_reach_and_descent',[rad(-65),-.035+reachOut,-.045],[0,reachOut,-.075]);
+   await go(pose+'_center_after_descent',[rad(-65),-.035,.03],[0,0,0]);
+   if(pose==='side'){
+    xr.holdClaw(0,performance.now());
+    const opening=state.gripper;
+    liveHand=()=>xr.holdClaw(opening>.2?-1:1,performance.now());
+    await wait(()=>Math.abs(state.gripper-opening)>.2,'sweep_parallel_claw');
+    liveHand=null;xr.holdClaw(0,performance.now());
+   }
+   hand.grip=false;
+   await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE','sweep_release_hold');
+  }else await sleep(250);
+  const beforeRoll=[...state.actual_q];
+  const spinCenter=[...state.actual_tcp.p];
+  const claw=state.gripper;
+  hand.trigger=.9;
+  await wait(()=>state.actual_q[5]-beforeRoll[5]>.15,pose+'_trigger_roll',9000);
+  hand.trigger=0;
+  await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE',pose+'_trigger_release');
+  if(Math.max(...beforeRoll.slice(0,5).map((q,i)=>Math.abs(q-state.actual_q[i])))>.002
+     ||Math.hypot(...spinCenter.map((p,i)=>p-state.actual_tcp.p[i]))>.001||state.gripper!==claw)
+   throw Error(pose+'_roll_moved_other_axis_or_claw');
+  const rolled=[...state.actual_q];
+  const entered=state.finite_position.entered_steps;
+  await sleep(300);
+  if(Math.abs(state.actual_q[5]-rolled[5])>.001||state.finite_position.entered_steps!==entered)
+   throw Error(pose+'_roll_did_not_hold');
+  hand.grip=true;
+  await sleep(250);
+  if(state.finite_position.entered_steps!==entered)throw Error(pose+'_roll_regrip_jump');
+  lift+=.012;hand.p=handAt();
+  await wait(()=>state.actual_tcp.p[2]-spinCenter[2]>.009,pose+'_lift_after_roll');
+  lift-=.012;hand.p=handAt();
+  await wait(()=>Math.abs(state.actual_tcp.p[2]-spinCenter[2])<.0015,pose+'_return_after_roll_lift');
+  hand.grip=false;
+  await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE',pose+'_lift_after_roll_release');
+  if(Math.abs(state.actual_q[5]-rolled[5])>.002)throw Error(pose+'_lift_changed_wrist_roll');
+  console.log('PASS',pose,'trigger-only J6, release hold, grip lift keeps roll');
+ }
+ if(timing.inputRejections)throw Error('arm_sweep_input_rejected:'+timing.inputRejections);
+}
+async function checkFixedGrasp(){
+ const assertLateralJaws=(toleranceDegrees=0.57)=>{
+  const [x,,z]=state.actual_tcp.q;
+  // World-space Y column of the controller orientation. The shipped fingers
+  // spread along controller Y, and both presets point that axis along base -Y.
+  if(1-2*(x*x+z*z)>-Math.cos(toleranceDegrees*Math.PI/180))throw Error('jaw_opening_not_lateral');
+ };
+ const center=[...state.actual_tcp.p];
+ assertLateralJaws();
+ const pressGrip=async()=>{hand.grip=true;await sleep(90);hand.grip=false;await sleep(90);};
+ const ramp=async(goal:number[],speed=.12)=>{
+  let done=false;
+  liveHand=dt=>{
+   const delta=goal.map((value,i)=>value-hand.p[i]);
+   const remaining=Math.hypot(...delta);
+   done=remaining<=speed*dt;
+   hand.p=done?[...goal]:hand.p.map((value,i)=>value+delta[i]*speed*dt/remaining);
+  };
+  await wait(()=>done,'hand_ramp',5000);
+  liveHand=null;
+ };
+ if(reversal){
+  await pressGrip();
+  await ramp([.085,.085,-.085]);
+  await wait(()=>state.actual_tcp.p.every((v:number,i:number)=>v-center[i]>.046),'side_corner',4000);
+  const edge=[...state.actual_tcp.p], reversed=performance.now();
+  await ramp([.085,.06,-.085]);
+  await wait(()=>state.actual_tcp.p[2]<edge[2]-.006,'side_inward',1000);
+  console.log('PASS side corner and inward reversal; hand reversal to observed 6 mm retreat (ms)',Math.round(performance.now()-reversed));
+  // Keep following throughout. A 5 cm return per axis leaves the hand offset
+  // from its original zero because the outward displacement was discarded.
+  await ramp([.035,.035,-.035]);
+  await wait(()=>Math.hypot(...state.actual_tcp.p.map((v:number,i:number)=>v-center[i]))<.003,'side_return');
+  await pressGrip();
+  await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE','side_drain');
+ }
+ const move=async(axis:number,handAxis:number,direction:number,handDirection:number)=>{
+  const start=state.actual_tcp.p[axis], before=state.finite_position.entered_steps;
+  const target=hand.p[handAxis]+handDirection*.018;
+  await pressGrip();
+  liveHand=dt=>{const error=target-hand.p[handAxis];hand.p[handAxis]+=Math.sign(error)*Math.min(Math.abs(error),.04*dt);};
+  await wait(()=>direction*(state.actual_tcp.p[axis]-start)>.015,'fixed_grasp_axis_'+axis,10000);
+  liveHand=null;await pressGrip();
+  await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE','fixed_grasp_hold');
+  if(state.finite_position.entered_steps<before+2)throw Error('expected_continuous_updates');
+  console.log('PASS fixed grasp translation / hold',axis,state.actual_tcp.p[axis]-start);
+ };
+ if(!sweepOnly&&!reversal){
+  await move(0,0,1,1);
+  await move(1,2,1,-1);
+  await move(2,1,1,1);
+  await pressGrip();
+  const before=state.finite_position.entered_steps;
+  hand.q=[Math.sin(.5),0,0,Math.cos(.5)];await sleep(300);
+  if(state.finite_position.entered_steps!==before)throw Error('wrist_changed_target');
+  await pressGrip();
+  await wait(()=>state.finite_position.phase==='ready','wrist_hold');
+ }
+ for(const pose of ['top','side']){
+  const position=[...state.actual_tcp.p];
+  if(sweepOnly)input.selectGraspPose(pose as 'side'|'top');
+  else{xr.graspButton(false);xr.graspButton(true);}
+  await wait(()=>state.finite_position.phase==='ready'&&state.finite_position.grasp_pose===pose,'switch_'+pose,28000);
+  if(Math.hypot(...state.actual_tcp.p.map((v:number,i:number)=>v-position[i]))>.001)throw Error('switch_position_changed');
+  const [x,y,z]=state.actual_tcp.q;
+  const toolZ=1-2*(x*x+y*y);
+  if(pose==='top'?toolZ>-.999:Math.abs(toolZ)>.01)throw Error('switch_orientation_wrong');
+  assertLateralJaws();
+  console.log('PASS grasp preset',pose,toolZ);
+  if(pose==='top'){
+   if(reversal){
+    const neutral=[...hand.p];
+    const first=performance.now();
+    await pressGrip();
+    if(cartesian){
+     const travel=async(offset:number[],name:string)=>{
+      await ramp(neutral.map((v,i)=>v+offset[i]),.08);
+      const wanted=[position[0]+offset[0],position[1]-offset[2],position[2]+offset[1]];
+      await wait(()=>Math.hypot(...state.actual_tcp.p.map((v:number,i:number)=>v-wanted[i]))<.0025,name,5500);
+      assertLateralJaws(1);
+     };
+     await travel([0,0,.060],'cartesian_top_negative_y');
+     await travel([0,0,-.060],'cartesian_top_positive_y');
+     await travel([.027,0,-.060],'cartesian_top_independent_x');
+     await travel([.027,.018,-.060],'cartesian_top_independent_z');
+     await travel([0,0,0],'cartesian_top_return');
+     console.log('PASS top independent Cartesian axes, lateral span 120 mm, no regrip');
+    }else{
+     await ramp([neutral[0],neutral[1]+.012,neutral[2]-.06],.08);
+     await wait(()=>state.actual_tcp.p[1]>position[1]+.05,'top_positive_y',2500);
+     const edge=state.actual_tcp.p[1], reverseStarted=performance.now();
+     await Promise.all([
+      ramp([neutral[0],neutral[1],neutral[2]+.035],.08),
+      wait(()=>state.actual_tcp.p[1]<edge-.003,'top_reversal_response',1450).then(()=>
+       console.log('PASS top reversal response (ms to observed 3 mm)',Math.round(performance.now()-reverseStarted))),
+     ]);
+     await wait(()=>state.actual_tcp.p[1]<position[1]-.026,'top_negative_y',4500);
+     await ramp(neutral,.08);
+     await wait(()=>Math.hypot(...state.actual_tcp.p.map((v:number,i:number)=>v-position[i]))<.003,'top_reversal_return');
+    }
+    await pressGrip();
+    await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE','top_reversal_hold');
+    assertLateralJaws(1);
+    console.log('PASS top continuous lateral reversal and lift (ms)',Math.round(performance.now()-first));
+   }
+   if(!reversal){
+   // Fixed world orientation across the half-ring, including both 90° edges.
+   if(sweepOnly){
+    directInput=true;
+    liveHand=()=>input.offerPose({p:hand.p as [number,number,number],q:[0,0,0,1]});
+    await sleep(170);
+   }else await pressGrip();
+   let previous=[...position];
+   const nudge=(p:number[])=>{
+    hand.p[0]+=p[0]-previous[0];
+    hand.p[1]+=p[2]-previous[2];
+    hand.p[2]-=p[1]-previous[1];
+    previous=p;
+   };
+   const go=async(p:number[],label:string)=>{
+    nudge(p);
+    await wait(()=>Math.hypot(...state.actual_tcp.p.map((v:number,i:number)=>v-p[i]))<.0025,label,10000);
+    assertLateralJaws(1);
+    const [x,y]=state.actual_tcp.q;
+    if(1-2*(x*x+y*y)>-.999)throw Error('downward_axis_drift');
+   };
+   const radius=Math.hypot(center[0],center[1])+.024;
+   const height=center[2]+.018;
+   const arc=(deg:number)=>[-radius*Math.cos(deg*Math.PI/180),radius*Math.sin(deg*Math.PI/180),height];
+   const startAngle=Math.atan2(position[1],-position[0])*180/Math.PI;
+   await go(arc(startAngle),'top_outer_rim');
+   for(let degrees=Math.min(-20,Math.floor(startAngle/10)*10);degrees>=-90;degrees-=10)await go(arc(degrees),'top_left_'+degrees);
+   console.log('PASS top grasp left edge',state.actual_tcp.p);
+   nudge([.08,-radius,height]);
+   await sleep(250);
+   previous=[0,-radius,height];
+   await go([0,-radius+.01,height+.003],'top_lateral_edge_slide');
+   await go([-.015,-radius+.01,height+.003],'top_inward_edge_return');
+   // Discarded outward input does not have to be unwound by the operator.
+   await go(arc(-80),'top_rejoin_outer_rim');
+   for(let degrees=-70;degrees<=90;degrees+=10)await go(arc(degrees),'top_right_'+degrees);
+   console.log('PASS top grasp right edge',state.actual_tcp.p);
+   for(let degrees=80;degrees>=-10;degrees-=10)await go(arc(degrees),'top_arc_return_'+degrees);
+   await go(center,'top_return_to_side_zone');
+   if(sweepOnly){liveHand=null;input.release();}
+   else await pressGrip();
+   await wait(()=>state.finite_position.phase==='ready'&&state.robot_state==='IDLE','grasp_edge_hold');
+   if(sweepOnly){
+    // Rebase the synthetic XR frame clock only after the direct source drains.
+    // Otherwise the wrapper correctly treats the intentional gap as a loss.
+    xr.reset();
+    xr.update(state,performance.now());
+    directInput=false;
+   }
+   console.log('PASS top grasp 180 degree sweep, edge slide and inward return');
+   if(!sweepOnly){
+    await move(2,1,-1,-1);
+    await move(0,0,-1,-1);
+   }
+   }
+   xr.holdClaw(0,performance.now());
+   liveHand=()=>xr.holdClaw(-1,performance.now());
+   await wait(()=>state.gripper<.65,'virtual_claw_open');
+   liveHand=null;xr.holdClaw(0,performance.now());
+   await wait(()=>pendingClaws.size===0,'claw_open_settled');
+   await sleep(150);
+   const opened=state.gripper;
+   liveHand=()=>xr.holdClaw(1,performance.now());
+   await wait(()=>state.gripper>opened+.2,'virtual_claw_close');
+   liveHand=null;xr.holdClaw(0,performance.now());
+   await wait(()=>pendingClaws.size===0,'claw_close_settled');
+   console.log('PASS progressive X/Y claw path',opened,state.gripper);
+  }
+ }
+ if(timing.inputRejections!==0)throw Error('fixed_grasp_input_rejected:'+timing.inputRejections);
+ console.log('PASS fixed grasp suite',JSON.stringify(timing));
+}
 try{
  await new Promise<void>((resolve,reject)=>{ws.onopen=()=>resolve();ws.onerror=()=>reject(Error('socket_error'));});
  send({v:1,type:'hello',request_id:'hello'});
@@ -76,10 +511,15 @@ try{
   if(mixedInput)input.offer([.02*Math.sin(seq),0,1],.0,-1);
   else if(noisyDirection)input.offer([.025*Math.sin(seq),0,1]);
   else if(continuous)input.offer([0,0,0],0,Math.floor(state.finite_position.entered_steps/2)%2===0?1:-1);
-  else if(!directInput)xr.apply(frame);
+  else if(!directInput)xr.apply(frame,armSweep?{p:[0,1.6,0],q:[0,0,0,1]}:undefined,xyzYaw);
   send(finiteXRTransportFrame(frame));
  },20);
  await prepare('initial');
+ if(gripXYZ)await checkGripXYZ();
+ else if(armSweep&&process.argv.includes('--acceleration-ab'))await checkAccelerationAB();
+ else if(armSweep)await checkArmSweep();
+ else if(fixedGrasp)await checkFixedGrasp();
+ else{
  const preparedGeneration=generation;
  if(process.argv.includes('--mixed-continuous')){
   const started=performance.now(),steps=state.finite_position.entered_steps;
@@ -198,6 +638,7 @@ try{
  await wait(()=>['DISARMED','READY'].includes(state.mode)&&state.robot_state==='IDLE','XR_tracking_stop',6000);
  hand.grip=false;hand.tracked=true;hand.p=[0,0,0];hand.q=[0,0,0,1];await sleep(100);
  await prepare('after_tracking_loss');console.log('PASS tracking loss/reprepare');
+ }
  clearInterval(timer);timer=null;ws.close();closed=true;
  let s=await status();const end=performance.now()+6000;
  while(s.session_owned&&performance.now()<end){await sleep(50);s=await status();}

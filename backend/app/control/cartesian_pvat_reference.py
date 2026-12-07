@@ -141,10 +141,12 @@ class MdhReferenceModel:
         log_inverse=np.eye(3)-skew/2+factor*(skew@skew)
         return (np.r_[5*(t[:3,3]-pose.p),r],np.vstack((5*j[:3],log_inverse@goal.inv().as_matrix()@j[3:])))
 
-    def inverse(self,pose,seed):
+    def inverse(self,pose,seed,*,local_limit=None):
         seed=_vector(seed,6)
         if np.any(seed<self.lower) or np.any(seed>self.upper):
             raise ValueError('cartesian_reference_joint_bounds')
+        step_limit=.05 if local_limit is None else local_limit
+        travel_limit=.15 if local_limit is None else local_limit
         # Neighboring 80ms endpoints usually need only two Newton updates.
         # Keep this local and bounded; no clipping, stale solution or relaxed
         # accuracy. General bounded IK remains available for remote targets.
@@ -163,10 +165,12 @@ class MdhReferenceModel:
             except np.linalg.LinAlgError:break
             if not np.isfinite(step).all():raise ValueError('cartesian_reference_nonfinite_or_shape')
             following=q+step
-            if (np.max(np.abs(step))>.05 or np.max(np.abs(following-seed))>=.15
+            if (np.max(np.abs(step))>step_limit or np.max(np.abs(following-seed))>=travel_limit
                     or np.any(following<self.lower) or np.any(following>self.upper)):
                 break
             q=following
+        if local_limit is not None:
+            raise ValueError('cartesian_reference_ik_local_limit')
         goal=Rotation.from_quat(pose.q);cached=[None,None]
         def linearization(q):
             if cached[0] is None or not np.array_equal(cached[0],q):

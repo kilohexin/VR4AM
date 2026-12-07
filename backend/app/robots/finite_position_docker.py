@@ -9,8 +9,8 @@ from app.commissioning.finite_position_site import MdhPositionModel
 
 
 class DockerFinitePositionAdapter(RealFinitePositionAdapter):
-    _stop_blocking_motion_methods=RealFinitePositionAdapter._stop_blocking_motion_methods | {'movel'}
-    _immediate_stop_latch_methods=RealFinitePositionAdapter._immediate_stop_latch_methods | {'movel'}
+    _stop_blocking_motion_methods=RealFinitePositionAdapter._stop_blocking_motion_methods | {'movel','towardj'}
+    _immediate_stop_latch_methods=RealFinitePositionAdapter._immediate_stop_latch_methods | {'movel','towardj'}
     position_policy='finite_position_docker'
     _position_joint_speed_cap=.6
     _position_rate_epsilon=1e-9  # Simulator differentiation can return 0.2000000000035 for 0.2.
@@ -70,6 +70,8 @@ class DockerFinitePositionAdapter(RealFinitePositionAdapter):
             'docker_pose_session.py','docker_pose_profile.py','vr_pose_reference.py','vr_pose_input.py','vr_pose_mailbox.py'))
         self._position_sources.update(Path(__file__).parents[3]/'scripts'/name for name in (
             'docker_pose_live.lua','vr_pose_mailbox.lua','vr_pose_tracker.lua','vr_pose_path.lua'))
+        self._position_sources.update(Path(__file__).parents[1]/'control'/name
+            for name in ('docker_grasp_session.py','endpoint_follow.py','cartesian_pvat_reference.py'))
         self._position_identity=self._source_identity();self._position_metadata=self._source_metadata()
 
     async def connect(self):
@@ -170,10 +172,13 @@ class DockerFinitePositionAdapter(RealFinitePositionAdapter):
     def _snapshot_read_timeout_ns(self,read_purpose):
         # Presentation has its own read budget. Captured time is unchanged and
         # pose admission/native feedback retain their independent freshness.
-        # Motion/preflight/stop reads never inherit this display allowance.
-        pose_display=(type(self) is DockerFinitePositionAdapter and self._docker_native
-            and getattr(self,'position_pose_follow_vr',False) is True)
+        # A delayed simulator grasp observation may return without granting a
+        # write lease. Preflight and stop keep their stricter, separate deadlines.
+        native=type(self) is DockerFinitePositionAdapter and self._docker_native
+        fixed_grasp=native and getattr(self,'position_fixed_grasp_vr',False) is True
+        pose_display=fixed_grasp or (native and getattr(self,'position_pose_follow_vr',False) is True)
         if read_purpose=='state' and (pose_display or self.docker_idle_input_safe()):return 1_000_000_000
+        if read_purpose=='position_progress' and fixed_grasp:return 500_000_000
         return super()._snapshot_read_timeout_ns(read_purpose)
 
     async def _read_snapshot_fields(self,client,latencies,deadline_ns,**kwargs):
@@ -256,9 +261,13 @@ class DockerFinitePositionAdapter(RealFinitePositionAdapter):
         if owner is self._docker_entry_owner:
             self._docker_entry_owner=None;self._docker_page_reads.set()
 
-    async def plan_step(self,*args,**kwargs):
+    def _hold_page_reads(self):
         if self._docker_entry_owner is not None:raise ValueError('position_busy')
         owner=object();self._docker_entry_owner=owner;self._docker_page_reads.clear()
+        return owner
+
+    async def plan_step(self,*args,**kwargs):
+        owner=self._hold_page_reads()
         try:return await super().plan_step(*args,**kwargs)
         except BaseException:
             self._release_page_reads(owner)
@@ -281,20 +290,42 @@ class DockerFinitePositionAdapter(RealFinitePositionAdapter):
                 raise
         return await self._get_docker_state()
 
-    async def _get_docker_state(self):
+    def _state_message_from_snapshot(self, snapshot):
+        state = super()._state_message_from_snapshot(snapshot)
+        if self._docker_native and getattr(self, 'position_fixed_grasp_vr', False) is True:
+            return state.model_copy(update={'robot_sample_mono_ns': snapshot.captured_ns})
+        return state
+
+    def _cached_docker_state(self):
         cached=self._docker_display_sample
-        if (cached is not None and self.position_busy and not self.position_aborted
+        fixed_grasp_progress=(cached is not None and self._docker_native
+            and getattr(self,'position_fixed_grasp_vr',False) is True
+            and cached[3].read_purpose=='position_progress')
+        # The grasp worker already reads progress at rest and between targets.
+        # Reuse it for display during that window without changing write ages.
+        display_age_ns=160_000_000 if fixed_grasp_progress else 100_000_000
+        if fixed_grasp_progress and self.position_busy and getattr(self,'position_arm_sweep_vr',False) is True:
+            # A brief slow progress read should not queue a second native
+            # display read. Preserve capture time and the separate write lease.
+            display_age_ns=self._snapshot_read_timeout_ns('position_progress')
+        if (cached is not None and (self.position_busy or fixed_grasp_progress) and not self.position_aborted
                 and not self._disconnecting and not self._latched_fault and not self._pump.fault
                 and not self._snapshot_calls.unknown_methods and not self._motion_calls.unknown_methods
                 and cached[0] is self._client and cached[1] is self.position_binding
                 and cached[2]==self._pump.generation
-                and 0<=self._clock()-cached[3].captured_ns<100_000_000):
+                and 0<=self._clock()-cached[3].captured_ns<display_age_ns):
             return self._state_message_from_snapshot(cached[3])
+
+    async def _get_docker_state(self):
+        cached=self._cached_docker_state()
+        if cached is not None:return cached
         # Only UI polling yields. Planning/revalidation/progress/stop reads keep
         # their own native ownership and deadlines. Do not substitute a cache.
         if self._docker_entry_owner is not None:
             try:await asyncio.wait_for(self._docker_page_reads.wait(),timeout=1.)
             except TimeoutError:pass
+            cached=self._cached_docker_state()
+            if cached is not None:return cached
         state=await super().get_state()
         if (getattr(self,'position_pose_follow_vr',False) is True and self.position_busy
                 and self._snapshot is not None):
@@ -321,10 +352,21 @@ class DockerFinitePositionAdapter(RealFinitePositionAdapter):
     async def _wait_for_next_stop_sample(self,read_started_ns):
         await self._position_progress_pause(read_started_ns)
 
+    def fixed_grasp_stop_confirmed(self):
+        stop = self._stop_transaction
+        return (
+            self._docker_native and getattr(self, "position_fixed_grasp_vr", False) is True
+            and self._docker_admission is not None and stop is not None and stop.confirmed
+            and not stop.unresolved and not self._latched_fault
+            and not self._motion_calls.unknown_methods and not self._snapshot_calls.unknown_methods
+            and not self._motion_calls.tasks and not self._motion_accepted
+            and not self._motion_write_stop_required
+        )
+
     def parallel_virtual_claw_available(self):
         from app.digital_twin.virtual_claw import DockerArmWithVirtualClaw
         return (type(self) is DockerFinitePositionAdapter and self._docker_native
-            and getattr(self,'position_pvat_vr',False) is True
+            and (getattr(self,'position_pvat_vr',False) or getattr(self,'position_fixed_grasp_vr',False))
             and type(self._docker_ready_client) is DockerArmWithVirtualClaw)
 
     async def command_parallel_virtual_claw(self,value,*,authorize):

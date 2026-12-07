@@ -34,13 +34,14 @@ button {
 }
 
 .operator-console {
+  --status-strip-height: 44px;
   display: grid;
   grid-template-rows: 80px minmax(0, 1fr) 80px;
   width: 100%;
   height: 100dvh;
   min-width: 960px;
   min-height: 640px;
-  padding-top: 44px;
+  padding-top: var(--status-strip-height);
   color: var(--white);
   border: 1px solid var(--line);
   background: var(--bg);
@@ -153,7 +154,8 @@ button {
   background: #ff2f43;
 }
 
-.command-button--vr {
+.command-button--vr,
+.command-button--ar {
   width: 194px;
   color: var(--white);
   border-color: #78909d;
@@ -259,7 +261,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-height: 44px;
+  min-height: var(--status-strip-height);
   color: #04131b;
   border-bottom: 1px solid #59e3ff;
   background: var(--cyan);
@@ -314,6 +316,7 @@ button {
 }
 
 .simulation-settings-panel input,
+.simulation-settings-panel select,
 .simulation-settings-panel button {
   min-width: 0;
   min-height: 38px;
@@ -332,11 +335,15 @@ button {
 }
 
 .simulation-settings-panel button:disabled,
-.simulation-settings-panel input:disabled {
+.simulation-settings-panel input:disabled,
+.simulation-settings-panel select:disabled {
   color: var(--muted);
   cursor: not-allowed;
   opacity: 0.72;
 }
+
+.simulation-settings-panel[hidden],
+.simulation-scale-control[hidden] { display: none; }
 
 .offline-rehearsal-panel {
   display: grid;
@@ -808,7 +815,8 @@ button {
   }
 
   .command-button--stop,
-  .command-button--vr {
+  .command-button--vr,
+  .command-button--ar {
     width: 140px;
   }
 
@@ -947,3 +955,389 @@ button {
 }
 
 .command-button--prepare span { font-size: 16px; line-height: 1.25; }
+.unified-console {
+  grid-template-rows: auto minmax(0, 1fr) 48px;
+  min-width: 0;
+  padding-top: 0;
+}
+
+.unified-console .offline-rehearsal-banner,
+.unified-console .simulator-label,
+.unified-console .command-button[hidden],
+.unified-console :is(.fault-row, .constraint-row):not([data-active="true"]),
+.unified-console:has(.entry-status[data-connected="false"]) .mode-heading,
+.unified-console[data-environment="real"] .console-desktop-controls,
+.unified-console[data-environment="real"] :is(.command-button--arm, .command-button--prepare) {
+  display: none;
+}
+
+.unified-console .top-bar {
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  padding: 14px 24px;
+}
+
+.unified-console .brand-lockup,
+.unified-console .command-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  width: auto;
+  height: auto;
+  gap: 10px;
+  padding: 0;
+}
+
+.unified-console .brand-lockup {
+  gap: 12px 18px;
+}
+
+.unified-console .brand-lockup h1 {
+  font-size: clamp(20px, 2vw, 26px);
+}
+
+.environment-switch {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: #040e16;
+}
+
+.environment-switch button {
+  padding: 7px 13px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+}
+
+.environment-switch button[aria-pressed="true"] {
+  color: var(--white);
+  background: #193c4d;
+}
+
+.environment-switch button:disabled {
+  cursor: not-allowed;
+  opacity: .65;
+}
+
+.entry-status {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.entry-status[data-connected="true"] {
+  color: var(--cyan);
+}
+
+.unified-console .command-actions .command-button {
+  width: auto;
+  min-height: 40px;
+  gap: 8px;
+  padding: 0 12px;
+  font-size: 15px;
+  white-space: nowrap;
+}
+
+.unified-console .command-button svg {
+  width: 17px;
+  height: 17px;
+}
+
+.unified-console :is(.console-entry-button, .command-button--vr, .command-button--ar) {
+  border: 1px solid #439bb0;
+  color: #ddf6ff;
+  background: #103947;
+}
+
+.unified-console .command-button:disabled {
+  opacity: .65;
+}
+
+.unified-console .console-main {
+  grid-template-columns: minmax(0, 1fr) clamp(300px, 27vw, 385px);
+}
+
+.unified-console .status-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  scrollbar-gutter: stable;
+}
+
+.unified-console .status-rail > * {
+  flex: none;
+  min-width: 0;
+}
+
+.unified-console .mode-heading {
+  height: auto;
+  min-height: 42px;
+  gap: 10px;
+  padding: 0 0 9px;
+}
+
+.unified-console .mode-heading .line-icon {
+  width: 23px;
+  height: 23px;
+  flex: none;
+}
+
+.unified-console .mode-heading strong {
+  font-size: 15px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.unified-console .simulation-settings-rail {
+  padding: 0;
+}
+
+.unified-console .simulation-settings-panel {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.03fr);
+  align-items: center;
+  gap: 7px 10px;
+  padding: 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: #0e202c;
+}
+
+.unified-console .simulation-settings-panel h2 {
+  margin-bottom: 2px;
+  color: var(--white);
+  font-size: 16px;
+}
+
+.unified-console .simulation-settings-panel :is(label, p) {
+  font-size: 12px;
+}
+
+.unified-console .simulation-settings-panel select {
+  width: 100%;
+  min-height: 32px;
+  padding: 0 7px;
+  font-size: 13px;
+}
+
+.unified-console .simulation-settings-panel :is(h2, p, button) {
+  grid-column: 1 / -1;
+}
+
+.unified-console .simulation-settings-panel button {
+  min-height: 32px;
+  margin-top: 3px;
+  font-size: 13px;
+}
+
+.position-telemetry {
+  container-type: inline-size;
+  display: grid;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: #0e202c;
+}
+
+.position-telemetry-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.position-telemetry-heading h2 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.position-telemetry-heading span,
+.position-telemetry dt {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.position-telemetry-status[data-delayed="true"] {
+  color: var(--amber);
+}
+
+.position-telemetry dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  margin: 0;
+}
+
+.position-telemetry dl + .position-telemetry-heading {
+  margin-top: 3px;
+}
+
+.position-telemetry dl > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: 5px 6px;
+  border: 1px solid #243b49;
+  border-radius: 4px;
+  background: #091923;
+}
+
+.position-telemetry dd {
+  margin: 0;
+  color: #d2eef7;
+  white-space: nowrap;
+  font-family: "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+@container (max-width: 228px) {
+  .position-telemetry dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.console-details {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line-soft);
+  border-radius: 6px;
+}
+
+.console-details summary {
+  color: #c7dae4;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.console-details[open] > summary {
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.unified-console .status-row {
+  grid-template-columns: 18px minmax(65px, .8fr) minmax(0, 1.5fr) auto;
+  gap: 6px;
+  min-height: 33px;
+  padding: 5px 0;
+}
+
+.unified-console .status-row .line-icon {
+  width: 17px;
+  height: 17px;
+}
+
+.unified-console .status-row :is(.status-label, .status-value, .status-value > span, .latency-values > span) {
+  min-width: 0;
+  padding: 0;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.unified-console .status-row .latency-values {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+}
+
+.unified-console .grip-shape {
+  width: 18px;
+  height: 18px;
+  border-width: 2px;
+}
+
+.unified-console .trigger-meter {
+  width: 13px;
+  height: 26px;
+  border-radius: 3px;
+}
+
+.unified-console .diagnostics-rail {
+  padding-top: 10px;
+}
+
+.unified-console .diagnostics-card {
+  padding: 9px;
+}
+
+.unified-console .diagnostics-joint-row {
+  grid-template-columns: 16px repeat(4, minmax(0, 1fr));
+}
+
+.unified-console .diagnostics-joint-row span {
+  overflow-wrap: anywhere;
+}
+
+.unified-console .joystick-layout {
+  grid-template-columns: minmax(0, 1fr) 88px;
+  gap: 8px;
+}
+
+.scene-reset-view {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: #c7dae4;
+  background: #0c1c28;
+  cursor: pointer;
+}
+
+.unified-console .help-strip {
+  padding-block: 0;
+  font-size: 13px;
+}
+
+@media (max-width: 900px) {
+  .unified-console {
+    grid-template-rows: auto auto auto;
+  }
+
+  .unified-console .top-bar {
+    padding: 12px 14px;
+  }
+
+  .unified-console .console-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .unified-console .simulation-viewport {
+    min-height: clamp(225px, 38dvh, 360px);
+  }
+
+  .unified-console .help-strip {
+    min-height: 44px;
+    padding: 8px 14px;
+  }
+}
+
+@media (min-width: 600px) and (max-width: 900px) {
+  #app.unified-console {
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+
+  .unified-console .console-main {
+    grid-template-columns: minmax(0, 1fr) clamp(240px, 39vw, 310px);
+  }
+
+  .unified-console .simulation-viewport {
+    min-height: 0;
+  }
+
+  .unified-console .status-rail {
+    padding: 10px 12px;
+    overflow-y: auto;
+  }
+}

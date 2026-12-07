@@ -65,6 +65,10 @@ export class SimulationSettingsPanel {
       this.editing = false;
     }
     const real = state.runtime === 'LEBAI';
+    const docker = state.runtime === 'LEBAI_DOCKER';
+    this.label.hidden = docker;
+    this.input.parentElement!.hidden = docker;
+    this.status.hidden = docker;
     this.label.textContent = real ? '真机比例（配置只读）' : '仿真位移比例';
     const stopped =
       state.connected &&

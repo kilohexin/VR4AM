@@ -17,6 +17,14 @@ export class RobotStateBuffer {
   push(state: RobotStateMessage): void {
     const newest = this.states.at(-1);
     if (newest && state.server_mono_ns <= newest.server_mono_ns) return;
+    if (newest && feedbackStamp(state) <= feedbackStamp(newest)) {
+      // Status and the virtual claw can update while the arm sample is reused.
+      this.states[this.states.length-1] = cloneRobotState({
+        ...state, robot_sample_mono_ns:feedbackStamp(newest),
+        actual_q:newest.actual_q, actual_tcp:newest.actual_tcp,
+      });
+      return;
+    }
     this.states = [...this.states.slice(-1), cloneRobotState(state)];
   }
 
@@ -24,7 +32,8 @@ export class RobotStateBuffer {
     const newest = this.states.at(-1);
     if (!newest) return null;
 
-    const stale = nowNs - newest.server_mono_ns > STALE_AFTER_NS;
+    const stamp = feedbackStamp(newest);
+    const stale = nowNs - stamp > STALE_AFTER_NS;
     const older = this.states.at(-2);
     if (!older) {
       return {
@@ -33,8 +42,8 @@ export class RobotStateBuffer {
       };
     }
 
-    const duration = newest.server_mono_ns - older.server_mono_ns;
-    const alpha = clamp01((nowNs - older.server_mono_ns) / duration);
+    const olderStamp = feedbackStamp(older);
+    const alpha = clamp01((nowNs - olderStamp) / (stamp-olderStamp));
     return {
       state: cloneRobotState({
         ...newest,
@@ -44,6 +53,10 @@ export class RobotStateBuffer {
       stale,
     };
   }
+}
+
+function feedbackStamp(state: RobotStateMessage): number {
+  return state.robot_sample_mono_ns ?? state.server_mono_ns;
 }
 
 function cloneRobotState(state: RobotStateMessage): RobotStateMessage {

@@ -63,13 +63,22 @@ class FinitePositionSession:
                 or getattr(self.recorder,'dropped_normal_events',0)):
             raise ValueError('position_recording_unavailable')
 
+    def _ready_for_step(self):
+        return True
+
+    def _require_entry(self,intent):
+        self.gate.require_entry(intent)
+
+    async def _plan_step(self,intent,*,authorize):
+        return await self.adapter.plan_step(intent,authorize=authorize)
+
     async def _run_step(self,intent):
         planning=True;marker=None
         try:
             marker=self.adapter.position_planning_marker()
             def entry_authorize():
-                self._monitor();self.gate.require_entry(intent)
-            plan=await self.adapter.plan_step(intent,authorize=entry_authorize)
+                self._monitor();self._require_entry(intent)
+            plan=await self._plan_step(intent,authorize=entry_authorize)
             planning=False
             def entered():
                 entry_authorize();self.gate.mark_entered(intent);self.phase='executing'
@@ -78,8 +87,9 @@ class FinitePositionSession:
             if self.closed:return  # Keep the original revocation cause during asynchronous cleanup.
             self.motion_id=result.motion_id
             if not result.complete:
-                if not result.entered and result.reason in ('position_entry_revoked','position_snapshot_expired'):
-                    self.phase='ready';self.reason=result.reason
+                if (not result.entered and not result.remote_unknown
+                        and result.reason in ('position_entry_revoked','position_snapshot_expired')):
+                    if self.phase!='hold':self.phase='ready';self.reason=result.reason
                 else:self.phase='fault';self.reason=result.reason
             else:self.phase='ready';self.reason=None
             await self.recorder.write_event(dict(kind='finite_position_result',complete=result.complete,
@@ -104,8 +114,8 @@ class FinitePositionSession:
                 except Exception:
                     if not self.closed:
                         self.phase='fault';self.reason=self.adapter._latched_fault or 'position_recording_unavailable'
-            elif reason in ('position_entry_revoked','position_snapshot_expired'):
-                self.phase='ready';self.reason=reason
+            elif reason in ('position_entry_revoked','position_snapshot_expired','position_sweep_deadband'):
+                if self.phase!='hold':self.phase='ready';self.reason=reason
             else:
                 self.phase='fault';self.reason=reason if reason.startswith('position_') else 'position_session_failed'
                 if self.adapter.position_busy:await self.adapter.stop(StopReason.FAULT)
@@ -125,6 +135,7 @@ class FinitePositionSession:
         if self.worker is not None:return
         if self.phase=='hold':return
         if self.gate.exhausted:self.phase='hold';return
+        if not self._ready_for_step():return
         intent=self.gate.take_latest()
         if intent is not None:
             self.phase='planning';self.reason=None;self._blocked_seq=None

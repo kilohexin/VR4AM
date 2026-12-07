@@ -11,6 +11,37 @@ async function flushSafetyChange(): Promise<void> {
 }
 
 describe('ArmPanel simulator safety', () => {
+  it('keeps the real console button on Stop even if readiness omits preparation', () => {
+    const send = vi.fn();
+    const panel = new ArmPanel(document.querySelector('#panel')!, send);
+    panel.setConnectionStatus({state:'connected'});
+    panel.setMode('READY');
+    panel.observeGrip(false);
+    panel.setHomeAllowed(false);
+    expect(panel.stopButton.textContent).toContain('停止');
+    panel.stopButton.click();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({type:'disarm'}));
+  });
+
+  it('offers a separate AR entry for an eligible runtime and an exit during AR', () => {
+    const open = vi.fn();
+    const panel = new ArmPanel(document.querySelector('#panel')!, vi.fn(), vi.fn(), vi.fn(), open);
+    expect(panel.arButton.hidden).toBe(true);
+    panel.setARAllowed(true);
+    expect(panel.arButton.hidden).toBe(false);
+    expect(panel.arButton.textContent).toContain('进入现场 AR');
+    panel.arButton.click();
+    expect(open).toHaveBeenCalledOnce();
+    panel.setVRStatus({state:'active'});
+    expect(panel.arButton.disabled).toBe(true);
+    panel.setVRStatus({state:'active',mode:'immersive-ar'});
+    expect(panel.vrButton.disabled).toBe(true);
+    expect(panel.arButton.textContent).toContain('退出 AR');
+    panel.setARAllowed(false);
+    expect(panel.arButton.disabled).toBe(false);
+    panel.setVRStatus({state:'idle'});
+    expect(panel.arButton.hidden).toBe(true);
+  });
   it('waits for the matching stop acknowledgement and a fresh release before unlocking',()=>{
     const sent:any[]=[];const panel=new ArmPanel(document.querySelector('#panel')!,m=>sent.push(m));
     panel.setConnectionStatus({state:'connected'});panel.setMode('READY');panel.observeGrip(false);

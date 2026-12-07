@@ -88,6 +88,23 @@ def test_isolated_launcher_preview_pins_verified_id_and_cannot_use_main_ui_port(
     assert len(calls)==1
 
 
+@pytest.mark.parametrize('duration', [None, 600])
+def test_fixed_grasp_launcher_defaults_to_manual_shutdown(monkeypatch, capsys, duration):
+    from app.digital_twin import docker_runtime as runtime
+    from scripts.run_lmaster_docker import main
+
+    def verify(name, *, isolated_test):
+        assert name == 'local-grasp' and isolated_test
+        return dict(container_id='verified-id', image_id='image-id', target='127.0.0.1', port=13030)
+
+    monkeypatch.setattr(runtime, 'verify_local_docker', verify)
+    args = ['--fixed-grasp-vr', '--isolated-test-container', 'local-grasp', '--port', '8780']
+    if duration is not None:
+        args.extend(['--test-seconds', str(duration)])
+    assert main(args) == 0
+    assert json.loads(capsys.readouterr().out)['test_seconds'] == duration
+
+
 @pytest.mark.parametrize('initial',['STOP','ROBOT_ON','IDLE','MOVING','PAUSED','ERROR','BOOTING','STARTING'])
 async def test_virtual_start_only_occurs_from_unstarted_states_and_never_resumes_or_resets(initial):
     from app.digital_twin.docker_runtime import ensure_docker_idle
@@ -128,3 +145,125 @@ async def test_docker_served_build_cannot_connect_to_an_embedded_foreign_ws_url(
         r=await c.get('/')
     assert r.status_code==200
     assert r.headers['content-security-policy']=="connect-src 'self' ws://localhost:8773 wss://localhost:8773"
+def test_fast_sweep_requires_isolated_docker_profile(tmp_path):
+    from app.digital_twin.docker_runtime import create_docker_app
+
+    with pytest.raises(ValueError, match='arm_sweep_acceleration_requires_isolated_profile'):
+        create_docker_app(tmp_path, fixed_grasp_vr=True, arm_sweep_vr=True,
+                          arm_sweep_acceleration_radps2=.3)
+
+
+@pytest.mark.parametrize('tuning', [
+    {'arm_sweep_acceleration_cap': .60},
+    {'arm_sweep_acceleration_cap': 5.},
+    {'arm_sweep_joint_speed_radps': 1.5},
+    {'arm_sweep_sideways_lead_mm': 18},
+    {'arm_sweep_aligned_feedback': True},
+])
+def test_sweep_tuning_requires_isolated_docker_profile(tmp_path, tuning):
+    from app.digital_twin.docker_runtime import create_docker_app
+
+    with pytest.raises(ValueError, match='arm_sweep_tuning_requires_isolated_profile'):
+        create_docker_app(tmp_path, fixed_grasp_vr=True, arm_sweep_vr=True, **tuning)
+
+
+@pytest.mark.parametrize('cap', [.30, .60, 5., 9.42])
+async def test_sweep_settings_require_idle_admitted_simulator(tmp_path, cap):
+    import asyncio
+    import httpx
+    from app.digital_twin.docker_runtime import create_docker_app
+
+    (tmp_path/'index.html').write_text('<html>Docker</html>', encoding='utf-8')
+    app = create_docker_app(tmp_path, fixed_grasp_vr=True, arm_sweep_vr=True,
+                            docker_test_container='isolated-sim', arm_sweep_acceleration_cap=cap)
+    clock = 1_000_000_000
+    sample = SimpleNamespace(read_completed_ns=clock, robot_state=SimpleNamespace(value='IDLE'), estop=None,
+                             running_motion=None, actual_qd=(0,)*6, target_qd=(0,)*6)
+    motion_calls = SimpleNamespace(unknown_methods=set())
+    backend = SimpleNamespace(_docker_admission={'port': 13030}, _snapshot=sample,
+                              _motion_calls=motion_calls, _snapshot_calls=SimpleNamespace(unknown_methods=set()),
+                              _clock=lambda: clock, position_busy=False, _latched_fault=None,
+                              position_arm_sweep_acceleration=.20, position_arm_sweep_scale=1.,
+                              position_arm_sweep_joint_speed=.6)
+    applied = []
+    gate = SimpleNamespace(released=True)
+    session = SimpleNamespace(busy=False, gate=gate, configure_sweep=lambda *args: applied.append(args))
+    app.state.backend = backend
+    app.state.control = SimpleNamespace(_fault=None, finite_position_session=session, control_generation=7,
+                                        _recovery_lock=asyncio.Lock(), _stop_unverified=False,
+                                        _pending_stop_completion=False, _explicit_gripper_current=None)
+    app.state.teleop_owner = object()
+    path = '/simulation/sweep-settings'
+    fields = {'acceleration_radps2': cap, 'motion_scale': 2.0, 'joint_speed_radps': 3.14}
+    headers = {'Origin': 'https://headset.test:8445'}
+
+    async def refresh():
+        sample.read_completed_ns = clock
+
+    async def refresh_after_replacement():
+        await refresh()
+        app.state.control.control_generation += 1
+
+    backend.get_state = refresh
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url='http://headset.test:8445') as client:
+        accelerations = [i/100 for i in range(10, min(round(cap*100), 60)+1)]
+        accelerations += [i/10 for i in range(7, round(cap*10)+1)]
+        if cap == 9.42:
+            accelerations.append(cap)
+        assert (await client.get(path)).json() == {
+            'acceleration_radps2': .20, 'motion_scale': 1.,
+            'joint_speed_radps': .6, 'available_joint_speeds': [i/10 for i in range(1, 31)]+[3.14],
+            'available_accelerations': accelerations,
+            'available_scales': [i/10 for i in range(5, 21)],
+        }
+        assert (await client.put(path, json=fields)).status_code == 403
+        for payload in (
+            {'acceleration_radps2': round(cap+.01, 2)}, {'acceleration_radps2': .165},
+            {'motion_scale': .4}, {'motion_scale': 2.1}, {'motion_scale': 1.55},
+            {'motion_scale': True}, {'motion_scale': '1.3'},
+            {'joint_speed_radps': .0}, {'joint_speed_radps': 3.1},
+            {'joint_speed_radps': 1.55}, {'joint_speed_radps': True},
+        ):
+            assert (await client.put(path, json={**fields, **payload},
+                                     headers=headers)).status_code == 422
+        for target, attribute, rejected in (
+            (backend, '_docker_admission', {'port': 3030}),
+            (backend, 'position_busy', True),
+            (sample, 'target_qd', (.003,)*6),
+            (gate, 'released', False),
+            (app.state.control, '_fault', 'stop_unverified'),
+            (app.state.control, '_pending_stop_completion', True),
+            (motion_calls, 'unknown_methods', {'towardj'}),
+            (app.state, 'teleop_owner', None),
+        ):
+            original = getattr(target, attribute)
+            setattr(target, attribute, rejected)
+            response = await client.put(path, json=fields, headers=headers)
+            assert response.status_code == (404 if attribute == '_docker_admission' else 409)
+            setattr(target, attribute, original)
+        assert not applied
+        backend.get_state = refresh_after_replacement
+        sample.read_completed_ns = clock-200_000_000
+        assert (await client.put(path, json=fields, headers=headers)).status_code == 409
+        assert not applied
+        backend.get_state = refresh
+        sample.read_completed_ns = clock-200_000_000
+        response = await client.put(path, json=fields, headers=headers)
+        assert response.status_code == 200
+        assert response.json()['motion_scale'] == 2.0
+        assert response.json()['joint_speed_radps'] == 3.14
+        assert applied == [(cap, 2., 3.14)]
+        assert (await client.get(path)).json() == response.json()
+
+        # A neutral-input watchdog can rebase the generation with no armed session.
+        # The settings are then only defaults for the next successful preparation.
+        app.state.control.finite_position_session = None
+        backend.get_state = refresh_after_replacement
+        sample.read_completed_ns = clock-200_000_000
+        response = await client.put(path, json={'acceleration_radps2': .20, 'motion_scale': 1.},
+                                    headers=headers)
+        assert response.status_code == 200
+        assert response.json()['motion_scale'] == 1.
+        assert response.json()['joint_speed_radps'] == 3.14
+        assert applied == [(cap, 2., 3.14)]

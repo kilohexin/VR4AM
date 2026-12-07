@@ -12,6 +12,8 @@ export interface RobotRuntimeSummary {
   actualTcp: Pose | null;
   gripper: number | null;
   latencyMs: number | null;
+  robotFeedbackAgeMs?: number | null;
+  arFeedback?: 'waiting' | 'stale' | 'live';
   hardwareVerified: false;
   targetControl?: TargetControlStatus | null;
   finitePosition?: FinitePositionStatus | null;
@@ -92,7 +94,61 @@ export function describeVrSafety(
       :finite.pitch_enabled?'Grip 控制平移和手腕俯仰 · 左X打开/Y闭合':'Grip 控制平移 · 左X打开/Y闭合';
     }
   }
+  if(finite?.policy==='finite_position_web'&&finite.arm_sweep){
+    core.footer='A解锁/确认准备位 · B停止 · 按住右 Grip 扫动';
+    if(core.tone==='cyan'&&!state.stopPending&&state.phase==='armed'&&finite.phase==='ready')
+      core.instruction='按住右 Grip 从当前位置开始扫动、伸缩和升降';
+    if(finite.continuous_sweep&&core.tone==='cyan'&&!state.stopPending){
+      if(finite.phase==='executing'){
+        core.title='连续跟随';
+        core.instruction='左右扫动、伸缩和升降 · 松开 Grip 停止更新目标';
+        if(finite.reason==='grasp_workspace_limit'){
+          core.title='已到平移边界';core.instruction='可以沿边移动或向内退回';
+        }else if(finite.reason==='grasp_kinematic_limit'){
+          core.title='当前方向不可达';core.instruction='稍微退回或换个方向';
+        }
+      }else if(finite.phase==='draining'){
+        core.title='正在到位';core.instruction='等待最后目标到位，再重新握持';
+      }
+    }
+  }
+  if(finite?.grasp_pose){
+    const pose=finite.grasp_pose==='side'?'水平侧抓':'垂直下抓';
+    core.footer='A解锁/准备 · B停止 · 右Grip跟随 · 右摇杆切姿态 · 左X/Y夹爪';
+    if(finite.arm_sweep)core.footer='A解锁/准备 · B停止 · 右Grip扫动 · 右扳机自转 · 右摇杆切姿态 · 左X/Y夹爪';
+    if(finite.grip_xyz)core.footer='A解锁/准备 · B停止 · 按住右Grip平移 · 右摇杆切姿态 · 左X/Y夹爪';
+    if(core.tone==='cyan'&&!state.stopPending){
+      core.title=finite.phase==='draining'?'正在到位':finite.phase==='planning'?'正在检查目标':pose;
+      core.instruction=finite.phase==='ready'
+        ?'右 Grip 开始平移 · 按下右摇杆切换侧抓/下抓'
+        :finite.phase==='executing'?'前后左右上下平移 · 再按 Grip 结束跟随':'等待机械臂到位';
+      if(finite.arm_sweep){
+        if(finite.phase==='ready')core.instruction='按住右 Grip 从当前位置开始扫动、伸缩和升降';
+        if(finite.phase==='executing')core.instruction='手臂左右扫动 · 松开 Grip 后保持';
+      }
+      if(finite.grip_xyz){
+        if(finite.phase==='ready')core.instruction='按住右 Grip 从当前位置开始跟随';
+        if(finite.phase==='executing')core.instruction='手柄前后左右上下 · 松开 Grip 后保持';
+      }
+      if(finite.reason?.startsWith('grasp_switch_')){
+        core.title='当前位置无法切换姿态';core.instruction=finite.arm_sweep?'先沿弧移回前方，再切换姿态':'可平移至工作区中间再尝试';
+      }
+      if(finite.phase==='executing'){
+        if(finite.reason==='grasp_workspace_limit'){
+          core.title='已到平移边界';core.instruction='可以沿边移动或向内退回';
+        }else if(finite.reason==='grasp_kinematic_limit'){
+          core.title='当前方向不可达';core.instruction='稍微退回或换个方向';
+        }else if(finite.reason==='grasp_feedback_wait'||(summary.robotFeedbackAgeMs??0)>=100){
+          core.title='正在等待机械臂反馈';core.instruction='反馈恢复后继续跟随';
+        }
+      }
+    }
+  }
+  if (summary.backend==='LEBAI' && summary.arFeedback) {
+    core.footer='A 解锁/准备 · B 停止 · 右 Grip 半圆跟随 · 左 X/Y 预览夹爪，松键发送';
+  }
   const statusLine = formatRuntimeSummary(summary)
+    + (summary.robotFeedbackAgeMs == null ? '' : ` · 反馈 ${Math.round(summary.robotFeedbackAgeMs)} ms`)
     + (target ? ' · 分段候选 · 未真机验收' : '');
   return {...core, statusLine};
 }
@@ -131,6 +187,10 @@ function describeSafety(
   }
   if (state.faultRecoverable && state.fault) {
     return presentation(readableFault(state.fault), '松开 Grip，按 B 复位并回 Home', 'red', 'warning');
+  }
+  if (state.fault === 'position_input_expired') {
+    const instruction = state.stopPending ? '正在确认停止，保持 Grip 松开' : '跟随已中断，保持 Grip 松开';
+    return presentation(readableFault(state.fault), instruction, 'red', 'warning');
   }
   if (state.fault) {
     return presentation('无法在线复位', '保持安全距离，检查 L Master/急停', 'red', 'warning');
@@ -209,6 +269,13 @@ function constraintInstruction(constraint: NonNullable<ArmSafetySnapshot['constr
 }
 
 function formatRuntimeSummary(summary: RobotRuntimeSummary): string {
+  if (summary.arFeedback) {
+    const label = summary.arFeedback === 'waiting' ? '等待反馈'
+      : summary.arFeedback === 'stale' ? '反馈过期 · 显示末次姿态' : '姿态同步';
+    const source = summary.backend === 'LEBAI' ? '真机反馈'
+      : summary.backend === 'LEBAI_DOCKER' ? 'Docker 仿真' : '等待连接';
+    return `现场 AR · ${source} · ${label}`;
+  }
   const tcp = summary.actualTcp
     ? summary.actualTcp.p.map((value) => value.toFixed(3).replace('-', '−')).join('/')
     : '—';
@@ -265,7 +332,7 @@ export class VrSafetyPanel {
     summary: RobotRuntimeSummary = EMPTY_RUNTIME_SUMMARY,
   ): void {
     const view = describeVrSafety(state, controllerSupported, summary);
-    const key = `${view.title}|${view.statusLine}|${view.instruction}|${view.tone}|${view.shape}`;
+    const key = `${view.title}|${view.statusLine}|${view.instruction}|${view.footer}|${view.tone}|${view.shape}`;
     if (key === this.lastKey) return;
     this.lastKey = key;
     this.draw(view);

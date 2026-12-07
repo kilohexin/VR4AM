@@ -8,14 +8,43 @@ import {
   isConnectionRejectedMessage,
   isDiagnosticsMessage,
   isFaultResetResultMessage,
+  isFinitePositionInputMessage,
   isHomeResultMessage,
   isOfflineRehearsalFeedbackMessage,
   isRobotStateMessage,
   isSimulationScaleResultMessage,
   isVRFrame,
+  supportsArmSweepAR,
+  type RobotStateMessage,
 } from '../src/protocol/messages';
 
 describe('protocol guards', () => {
+  it('accepts continuous real sweep telemetry after more than ten targets', () => {
+    const finite = {policy:'finite_position_web',phase:'executing',generation:1,entered_steps:11,motion_id:11,
+      reason:null,hardware_verified:false,vr_enabled:true,arm_sweep:true};
+    const state = {...robotFixture,backend:'LEBAI',real_robot_mode:'control'};
+    expect(isRobotStateMessage({...state,finite_position:finite})).toBe(false);
+    expect(isRobotStateMessage({...state,finite_position:{...finite,continuous_sweep:true}})).toBe(true);
+  });
+
+  it('offers the shared AR entry to the two arm-sweep backends with the matching policy', () => {
+    const state: RobotStateMessage = {...robotFixture as RobotStateMessage,
+      backend:'LEBAI',real_robot_mode:'control',
+      finite_position:{policy:'finite_position_web',phase:'inactive',generation:1,entered_steps:0,
+        motion_id:null,reason:null,hardware_verified:false,vr_enabled:true,arm_sweep:true}};
+    expect(supportsArmSweepAR(state)).toBe(true);
+    expect(supportsArmSweepAR({...state,real_robot_mode:'readonly'})).toBe(false);
+    expect(supportsArmSweepAR({...state,backend:'LEBAI_FAKE'})).toBe(false);
+    expect(supportsArmSweepAR({...state,backend:'LEBAI_DOCKER',
+      finite_position:{...state.finite_position!,policy:'finite_position_docker'}})).toBe(true);
+    expect(supportsArmSweepAR({...state,finite_position:{...state.finite_position!,arm_sweep:false}})).toBe(false);
+  });
+  it('accepts relative sweep offsets and rejects the retired absolute sweep field', () => {
+    const base = {v:1,type:'finite_position_input',session_id:'xr-finite-test',
+      generation:1,seq:1,kind:'held',vector:[0,0,0]};
+    expect(isFinitePositionInputMessage({...base,relative_sweep:[Math.PI,.06,-.07]})).toBe(true);
+    expect(isFinitePositionInputMessage({...base,sweep:[Math.PI/2,0,0]})).toBe(false);
+  });
   it('accepts only exact correlated offline rehearsal feedback variants', () => {
     const beginAccepted = {
       v: 1,
@@ -341,6 +370,13 @@ describe('protocol guards', () => {
   it('rejects out-of-range trigger and gripper values', () => {
     expect(isVRFrame({...vrFixture, right: {...vrFixture.right, trigger: 1.01}})).toBe(false);
     expect(isRobotStateMessage({...robotFixture, gripper: -0.01})).toBe(false);
+  });
+
+  it('accepts an older robot measurement and rejects a future measurement', () => {
+    const state = {...robotFixture, server_mono_ns:100};
+    expect(isRobotStateMessage({...state, robot_sample_mono_ns:70})).toBe(true);
+    expect(isRobotStateMessage({...state, robot_sample_mono_ns:null})).toBe(true);
+    expect(isRobotStateMessage({...state, robot_sample_mono_ns:101})).toBe(false);
   });
 
   it('rejects unknown visibility, mode, and backend state enums', () => {

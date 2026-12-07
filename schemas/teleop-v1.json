@@ -4,6 +4,10 @@
     "FinitePositionStatus": {
   "additionalProperties": false,
   "properties": {
+    "grasp_pose": {"enum": ["side", "top", null], "default": null},
+    "arm_sweep": {"type":"boolean","default":false},
+    "continuous_sweep": {"type":"boolean","default":false},
+    "grip_xyz": {"type":"boolean","default":false},
     "vr_enabled": {"type":"boolean","default":false},
     "pitch_enabled": {"type":"boolean","default":false},
     "spin_enabled": {"type":"boolean","default":false},
@@ -78,7 +82,16 @@
 },
     "FinitePositionInputMessage": {
   "additionalProperties": false,
+  "allOf": [{
+    "if": {"required":["relative_sweep"],"properties":{"relative_sweep":{"type":"array"}}},
+    "then": {
+      "properties":{"spin":{"enum":[0,1]}},
+      "if":{"required":["spin"],"properties":{"spin":{"const":1}}},
+      "then":{"properties":{"relative_sweep":{"const":[0,0,0]}}}
+    }
+  }],
   "properties": {
+    "grasp_pose": {"enum": ["side", "top", null], "default": null},
     "v": {
       "const": 1,
       "title": "V",
@@ -118,6 +131,11 @@
     "pitch": {"type":"number","minimum":-1,"maximum":1,"default":0},
     "spin": {"type":"number","minimum":-1,"maximum":1,"default":0},
     "hand_pose": {"anyOf":[{"$ref":"#/$defs/Pose"},{"type":"null"}],"default":null},
+    "relative_sweep": {"anyOf":[{"type":"array","minItems":3,"maxItems":3,"prefixItems":[
+      {"type":"number","minimum":-6.283185307179586,"maximum":6.283185307179586},
+      {"type":"number","minimum":-1,"maximum":1},
+      {"type":"number","minimum":-1,"maximum":1}
+    ]},{"type":"null"}],"default":null},
     "vector": {
       "maxItems": 3,
       "minItems": 3,
@@ -650,6 +668,14 @@
           ],
           "default": null,
           "title": "Ack Seq"
+        },
+        "robot_sample_mono_ns": {
+          "anyOf": [
+            {"minimum": 0, "type": "integer"},
+            {"type": "null"}
+          ],
+          "default": null,
+          "title": "Robot Sample Mono Ns"
         },
         "mode": {
           "$ref": "#/$defs/TeleopMode"

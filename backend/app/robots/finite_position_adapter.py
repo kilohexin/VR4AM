@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import math
+from time import perf_counter_ns
 from dataclasses import asdict
 from pathlib import Path
 from app.control.finite_position_types import *
@@ -100,15 +101,16 @@ class _FinitePositionCore(RealLebaiAdapter):
             and all(marker[i] is current[i] for i in (0,1,3,4))
             and marker[2]==current[2] and marker[5]==current[5])
 
-    def _position_feedback_limits(self,s):
+    def _position_feedback_limits(self,s,*,acceleration_monitor=None,joint_speed_limit=None):
         fault=self._motion_boundary_fault(s)
         if fault:raise ValueError('position_'+fault)
         if not self._joints_inside_limits(s.target_q):raise ValueError('position_joint_outside_soft_limits')
-        limits=self.settings.control
-        if (any(abs(x)>limits.max_joint_speed_radps+self._position_rate_epsilon for v in (s.actual_qd,s.target_qd) for x in v)
-                or any(abs(x)>self._position_acceleration.limit+self._position_rate_epsilon for x in s.target_qdd)):
+        speed=self.settings.control.max_joint_speed_radps if joint_speed_limit is None else joint_speed_limit
+        monitor=self._position_acceleration if acceleration_monitor is None else acceleration_monitor
+        if (any(abs(x)>speed+self._position_rate_epsilon for v in (s.actual_qd,s.target_qd) for x in v)
+                or any(abs(x)>monitor.limit+self._position_rate_epsilon for x in s.target_qdd)):
             raise ValueError('position_reported_rate_limit')
-        self._position_acceleration.observe(s.actual_qdd,captured_ns=s.captured_ns,now_ns=self._clock())
+        monitor.observe(s.actual_qdd,captured_ns=s.captured_ns,now_ns=self._clock())
 
     def _position_entry_snapshot(self,plan):
         latest=self._snapshot
@@ -187,13 +189,20 @@ class _FinitePositionCore(RealLebaiAdapter):
             if index==QUIET_OBSERVATION_READS-1:return s
             await self._sleep(QUIET_OBSERVATION_INTERVAL_S)
 
-    async def plan_step(self,intent,*,authorize):
+    async def plan_step(self,intent,*,authorize,target_builder=None):
         if intent.pitch and not self.position_pitch_enabled:raise ValueError('position_pitch_not_authorized')
         if intent.spin and not self.position_spin_enabled:raise ValueError('position_spin_not_authorized')
         binding=self.position_binding;self._position_health(binding);authorize()
         if self.position_busy:raise ValueError('position_busy')
         self._position_plan=None;self._position_plan_observer=None
         began=self._clock();model_identity=self.position_model.model_sha256
+        stage_started=perf_counter_ns()
+        durations={}
+        def stage(name):
+            nonlocal stage_started
+            now=perf_counter_ns()
+            durations[name]=(now-stage_started)/1e6
+            stage_started=now
         def live():
             authorize();self._position_health(binding)
             if self.position_model.model_sha256!=model_identity:raise ValueError('position_model_changed')
@@ -201,18 +210,25 @@ class _FinitePositionCore(RealLebaiAdapter):
         try:
             async with asyncio.timeout(PLAN_NS/1e9):
                 s=await self._position_quiet_snapshot('position_plan',live);live()
+                stage('initial_snapshot')
                 if not self._preflight_from_snapshot(s).ready:raise ValueError('position_preflight')
                 if not 0<=self._clock()-s.captured_ns<INPUT_NS:raise ValueError('position_snapshot_expired')
                 if any(abs(x)>1e-8 for v in (s.actual_qd,s.actual_qdd,s.target_qd,s.target_qdd) for x in v):
                     raise ValueError('position_initial_not_stable')
-                start=self._position_sample(s);p,q=build_position_target(start,intent,step_m=self.position_step_m,angle_step_rad=self.position_angle_step_rad)
+                start=self._position_sample(s)
+                if target_builder is None:
+                    p,q=build_position_target(start,intent,step_m=self.position_step_m,angle_step_rad=self.position_angle_step_rad)
+                else:
+                    p,q=target_builder(start)
                 if any(not lo<=x<=hi for lo,x,hi in zip(self.settings.startup_tcp_min_m,p,self.settings.startup_tcp_max_m)):
                     raise ValueError('position_workspace')
                 if (intent.pitch or intent.spin) and (self._position_pitch_reference is None
                         or angle(self._position_pitch_reference,q)>self.position_rotation_range_rad+1e-10):
                     raise ValueError('position_pitch_limit')
+                stage('target_geometry')
                 raw=await self._position_math('kinematics_inverse',lambda:self._client.kinematics_inverse(
                     pose_to_lebai(Pose(p=p,q=q)),list(s.actual_q)),live)
+                stage('native_ik')
                 if raw is None:raise ValueError('position_ik_unreachable')
                 goal=joint_vector(raw,'position_ik_invalid');fk=[]
                 for fraction in FRACTIONS:
@@ -221,6 +237,7 @@ class _FinitePositionCore(RealLebaiAdapter):
                     pose=pose_from_lebai(raw);fk.append((tuple(pose.p),tuple(pose.q)))
                 if math.dist(fk[-1][0],p)>1e-5 or angle(fk[-1][1],q)>1e-4:
                     raise ValueError('position_ik_endpoint_mismatch')
+                stage('native_fk_all_five')
                 audit=await asyncio.to_thread(audit_position_path,start,goal,fk_samples=tuple(fk),
                     settings=self.settings,model=self.position_model,target_q=q,
                     pitch_reference=self._position_pitch_reference if self.position_pitch_enabled else None,
@@ -228,11 +245,14 @@ class _FinitePositionCore(RealLebaiAdapter):
                     joint_speed_cap=getattr(self,'_position_joint_speed_cap',.05),rotation_range_rad=self.position_rotation_range_rad,
                     optimize_short_steps=getattr(self,'position_policy',None)=='finite_position_docker')
                 live()
+                stage('path_audit')
                 await self._emit_event(dict(kind='finite_position_plan',input_seq=intent.seq,
                     start_tcp=list(start.tcp_p),target_tcp=list(p),target_orientation=list(q),
                     pitch=intent.pitch,spin=intent.spin,goal_joints=list(goal),audit=asdict(audit),
-                    planning_timeout_ms=PLAN_NS/1e6,entry_policy='fresh_identical_start_after_planning'))
+                    planning_timeout_ms=PLAN_NS/1e6,planning_stage_wall_ms=dict(durations),
+                    entry_policy='fresh_identical_start_after_planning'))
                 live()
+                stage('plan_record')
                 fresh=await self._read_snapshot(read_purpose='position_revalidate');live()
                 if not self._position_same_inputs(s,fresh):raise ValueError('position_observer_changed')
                 if not self._preflight_from_snapshot(fresh).ready:raise ValueError('position_preflight')
@@ -242,6 +262,10 @@ class _FinitePositionCore(RealLebaiAdapter):
                 self._position_plan_observer=fresh
                 self._position_plan=PositionPlan(binding,intent.seq,self._position_sample(fresh),p,q,goal,
                     audit.joint_speed,audit.joint_acceleration,self._clock(),audit,self.position_arrival_policy)
+                stage('revalidate')
+                if getattr(self,'position_real_arm_sweep',False):
+                    self._schedule_sdk_diagnostic(dict(kind='real_sweep_plan_ready',input_seq=intent.seq,
+                        planning_stage_wall_ms=durations))
                 return self._position_plan
         except TimeoutError:
             raise ValueError('position_planning_expired') from None

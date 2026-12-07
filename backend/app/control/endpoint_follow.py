@@ -9,6 +9,8 @@ import math
 
 from app.schemas.messages import Pose
 
+ENDPOINT_REPLY_TIMEOUT_NS = 200_000_000
+
 
 @dataclass(frozen=True)
 class Endpoint:
@@ -18,12 +20,15 @@ class Endpoint:
 
 
 class EndpointMailbox:
-    def __init__(self,session,generation,lower,upper):
+    def __init__(self,session,generation,lower,upper,*,reply_timeout_ns=ENDPOINT_REPLY_TIMEOUT_NS):
         if type(session) is not str or not session or type(generation) is not int or generation<0:
             raise ValueError('endpoint_identity')
         if any(len(v)!=3 or any(type(x) not in (int,float) or not math.isfinite(x) for x in v) for v in (lower,upper)):
             raise ValueError('endpoint_workspace')
         if any(a>=b for a,b in zip(lower,upper)):raise ValueError('endpoint_workspace')
+        if reply_timeout_ns is not None and (type(reply_timeout_ns) is not int or reply_timeout_ns<=0):
+            raise ValueError('endpoint_reply_timeout')
+        self.reply_timeout_ns=reply_timeout_ns
         self.session=session;self.generation=generation;self.lower=tuple(lower);self.upper=tuple(upper)
         self.phase='active';self.fault=None;self.unknown=False;self.completed_writes=0
         self.latest=None;self.inflight=None;self.last_seq=-1;self.last_capture=None;self.last_now=None
@@ -45,7 +50,8 @@ class EndpointMailbox:
         if type(now) is not int or now<0 or self.last_now is not None and now<self.last_now:
             self._reject('endpoint_clock')
         self.last_now=now
-        if self.inflight is not None and now-self.entered_ns>=200_000_000:
+        if (self.inflight is not None and self.reply_timeout_ns is not None
+                and now-self.entered_ns>=self.reply_timeout_ns):
             self.fail('endpoint_reply_deadline')
 
     def offer(self,session,generation,seq,captured_ns,pose,now_ns):
@@ -87,7 +93,6 @@ class EndpointMailbox:
         if (self.inflight is None or type(seq) is not int or seq!=self.inflight.seq
                 or type(motion_id) is not int or not 0<=motion_id<2**53):
             self._reject('endpoint_receipt')
-        if now_ns-self.entered_ns>=200_000_000:self.fail('endpoint_reply_deadline')
         item=self.inflight;self.inflight=None;self.completed_writes+=1
         if self.fault:return  # Late return cannot erase earlier uncertainty.
         self._final_pose=item.pose.model_copy(deep=True);self.last_motion_id=motion_id

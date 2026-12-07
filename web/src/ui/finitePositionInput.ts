@@ -1,4 +1,5 @@
 import type {FinitePositionInputMessage,Vec3,Pose} from '../protocol/messages';
+import {isArmSweep} from '../protocol/messages';
 
 export const FINITE_POSITION_DEADZONE=.15;
 
@@ -18,8 +19,8 @@ export class FinitePositionInput {
    generation:this.generation,seq:++this.seq,kind:'held',vector:length>FINITE_POSITION_DEADZONE?vector.map(x=>x/length) as Vec3:[0,0,0],
    ...(pitch?{pitch}:{}),...(spin?{spin}:{})});
  }
- release():void {
-  if(!this.held)return;this.held=false;
+ release(confirmRecovery=false):void {
+  if(!this.sessionId||(!this.held&&!confirmRecovery))return;this.held=false;
   this.send({v:1,type:'finite_position_input',session_id:this.sessionId,generation:this.generation,
    seq:++this.seq,kind:'release',vector:[0,0,0]});
  }
@@ -29,6 +30,18 @@ export class FinitePositionInput {
   this.held=true;this.outstanding=true;
   this.send({v:1,type:'finite_position_input',session_id:this.sessionId,generation:this.generation,
    seq:++this.seq,kind:'held',vector:[0,0,0],hand_pose:{p:[...pose.p],q:[...pose.q]}});
+ }
+ selectGraspPose(pose:'side'|'top'):void {
+  if(!this.sessionId.startsWith('xr-finite-')||this.held)return;
+  this.outstanding=true;
+  this.send({v:1,type:'finite_position_input',session_id:this.sessionId,generation:this.generation,
+   seq:++this.seq,kind:'held',vector:[0,0,0],grasp_pose:pose});
+ }
+ offerSweep(sweep:Vec3,spin=false):void {
+  if(!this.sessionId.startsWith('xr-finite-')||!isArmSweep(sweep))return;
+  this.held=true;this.outstanding=true;
+  this.send({v:1,type:'finite_position_input',session_id:this.sessionId,generation:this.generation,
+   seq:++this.seq,kind:'held',vector:[0,0,0],relative_sweep:sweep,...(spin?{spin:1}:{})});
  }
  observe(phase:string):void {
   if(['planning','executing','draining'].includes(phase))this.sawBusy=true;

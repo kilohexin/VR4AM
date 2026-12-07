@@ -776,6 +776,28 @@ def test_fault_reset_recoverable_whitelist_is_exact() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop_confirmed", [True, False])
+async def test_fixed_grasp_workspace_reset_requires_verified_stop_and_never_homes(
+    stop_confirmed: bool,
+) -> None:
+    control, _latest, backend, _clock = make_control()
+    await enter_published_recoverable_fault(control)
+    backend.position_fixed_grasp_vr = True
+    backend.fixed_grasp_stop_confirmed = lambda: stop_confirmed
+    backend.position_busy = True
+    control._fault = "grasp_workspace"
+
+    assert control.can_reconnect_for_fixed_grasp_reset() is stop_confirmed
+    result = await control.reset_fault()
+
+    assert result.accepted is stop_confirmed
+    assert backend.home_phases == []
+    assert backend.position_busy is not stop_confirmed
+    assert control._fault == (None if stop_confirmed else "grasp_workspace")
+    assert backend.stops == [StopReason.FAULT] * (2 if stop_confirmed else 1)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("fault", "reason", "message"),
     [

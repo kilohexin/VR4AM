@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from typing import Any
+from urllib.parse import urlsplit
 
 import anyio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -32,6 +34,10 @@ from app.schemas.messages import (
 router = APIRouter()
 
 
+class _RealStateReadUnconfirmed(BackendCommandError):
+    """The real page sender lost authoritative SDK feedback."""
+
+
 async def _send_json(
     websocket: WebSocket,
     payload: dict[str, Any],
@@ -59,19 +65,32 @@ async def state_sender(
         state_hz = settings.lebai.control.state_hz
     period_s = 1.0 / state_hz
     clock = asyncio.get_running_loop().time
+    receipt_owned_claw = getattr(getattr(control,'backend',None),'position_real_grasp_controls',False) is True
+    # Receipt-owned claw observation can wait on the SDK. Let that profile
+    # process operator requests while waiting, and serialize only its send.
+    observation_lock = nullcontext() if receipt_owned_claw else send_lock
+    message_lock = send_lock if receipt_owned_claw else nullcontext()
     while True:
         if close_requested is not None and close_requested.is_set():return
         idle_period=getattr(control,'idle_display_period_s',lambda:0.)()
         cycle_period=max(period_s,idle_period)
-        async with send_lock:
+        async with observation_lock:
             if close_requested is not None and close_requested.is_set():return
             started = clock()
             if read_pending is not None:read_pending.set()
-            try:state = await control.state_message()
+            try:
+                state = await control.state_message()
+            except BackendCommandError as error:
+                backend = control.backend
+                if (getattr(backend, 'position_real_continuous_sweep', False) is True
+                        and backend._snapshot_calls.unknown_methods):
+                    raise _RealStateReadUnconfirmed(str(error)) from error
+                raise
             finally:
                 if read_pending is not None:read_pending.clear()
-            if close_requested is not None and close_requested.is_set():return
-            await websocket.send_json(state.model_dump(mode="json"))
+            async with message_lock:
+                if close_requested is not None and close_requested.is_set():return
+                await websocket.send_json(state.model_dump(mode="json"))
         # The configured period includes reading/encoding/sending. Sleeping a
         # full period after that work ages feedback beyond the settling gate.
         # Drop missed slots rather than issuing a catch-up burst of SDK reads.
@@ -399,8 +418,12 @@ async def _receive_operator_messages(
                 event=dict(kind='finite_position_input',
                     input_seq=message.seq,generation=message.generation,event=message.kind,
                     vector=list(message.vector),pitch=message.pitch,spin=message.spin,received_ns=received_ns)
+                if message.grasp_pose is not None:
+                    event['grasp_pose']=message.grasp_pose
                 if message.hand_pose is not None:
                     event['hand_pose']=message.hand_pose.model_dump()
+                if message.relative_sweep is not None:
+                    event['relative_sweep']=list(message.relative_sweep)
                 await control.recorder.write_event(event,received_ns)
             continue
 
@@ -493,7 +516,15 @@ async def _receive_operator_messages(
                 )
         elif message.type == "disarm":
             jobs.cancel_gripper()
-            await control.disarm()
+            try:
+                await control.disarm()
+            except BackendCommandError:
+                if (getattr(getattr(control,'backend',None),'position_real_continuous_sweep',False)
+                        is not True or not control._stop_unverified):
+                    raise
+                # The control layer latched the fault and revoked motion.
+                # Keep the state sender attached and omit the success ACK.
+                continue
             await _send_json(
                 websocket,
                 {"v": 1, "type": "disarm_ack", "request_id": message.request_id},
@@ -716,12 +747,13 @@ async def _run_coupled_session(
                 and control._preparation_unlock is None
                 and (position_session is None or (position_session.worker is None
                     and position_session.phase in ('ready','hold') and position_session.gate.released)))
-            drain_docker_stop=(idle_web and wait_error is None
-                and getattr(control.backend,'position_policy',None)=='finite_position_docker'
+            drain_owned_stop=(idle_web and wait_error is None
+                and (getattr(control.backend,'position_policy',None)=='finite_position_docker'
+                    or getattr(control.backend,'position_real_continuous_sweep',False) is True)
                 and any(task in control._backend_stop_owners and not task.done() for task in tasks))
             try:
-                if drain_docker or drain_docker_stop:
-                    # Completed actions or an already-owned Docker stop:
+                if drain_docker or drain_owned_stop:
+                    # Completed Docker actions or an already-owned stop:
                     # block new input/ticks and let existing reads/stop
                     # verification reach their original bounded deadlines.
                     # on_disconnect still reuses the original stop episode.
@@ -763,23 +795,51 @@ async def _run_coupled_session(
 
 @router.websocket("/ws/v1/teleop")
 async def teleop_websocket(websocket: WebSocket) -> None:
-    await websocket.accept()
     app = websocket.app
     control: RobotControl = app.state.control
     backend=control.backend
+    if getattr(backend,'position_real_continuous_sweep',False) is True:
+        try:
+            origin=urlsplit(websocket.headers.get('origin',''))
+            same_origin=(origin.scheme in ('http','https')
+                and origin.netloc==websocket.headers.get('host'))
+        except ValueError:
+            same_origin=False
+        if not same_origin:
+            await websocket.close(code=1008,reason='teleop_origin')
+            return
+        if websocket.query_params.get('control') != 'operator':
+            # An old tab can retry automatically after the previous backend
+            # exits. Only the explicit control action may claim this session.
+            await websocket.accept()
+            await websocket.send_json(dict(v=1,type='connection_rejected',reason='backend_fault',
+                message='请刷新真机页面，并在头显里点击「连接真机」。'))
+            await websocket.close(code=4410,reason='real_operator_join_required')
+            return
+    await websocket.accept()
+    reset_reconnect = (control._fault == "grasp_workspace"
+                       and control.can_reconnect_for_fixed_grasp_reset())
     if (getattr(backend,'position_policy',None) in ('finite_position_docker','finite_position_web')
-            and (control._fault or backend._latched_fault
-                or backend._snapshot_calls.unknown_methods or backend._motion_calls.unknown_methods)):
+            and (backend._latched_fault or backend._snapshot_calls.unknown_methods
+                or backend._motion_calls.unknown_methods
+                or control._fault and not reset_reconnect)):
         message='后端故障已锁存，已停止自动重连；请查看诊断，恢复后刷新页面。'
         await websocket.send_json(dict(v=1,type='connection_rejected',reason='backend_fault',message=message))
         await websocket.close(code=4410,reason='backend_fault')
         return
     owner_token = object()
+    session_ended=getattr(app.state,'real_control_session_ended',None)
     async with app.state.teleop_owner_lock:
-        owns_connection = app.state.teleop_owner is None
+        retired=session_ended is not None and session_ended.is_set()
+        owns_connection = app.state.teleop_owner is None and not retired
         if owns_connection:
             app.state.teleop_owner = owner_token
     if not owns_connection:
+        if retired:
+            await websocket.send_json(dict(v=1,type='connection_rejected',reason='backend_fault',
+                message='本次真机会话已结束。'))
+            await websocket.close(code=4410,reason='real_control_session_ended')
+            return
         message = "已有控制页面占用，请关闭电脑端网页后重试。"
         await websocket.send_json(
             {
@@ -862,12 +922,25 @@ async def teleop_websocket(websocket: WebSocket) -> None:
                         latest = LatestVRFrame()
                         control.latest = latest
                         app.state.latest = latest
+                if isinstance(session_error, _RealStateReadUnconfirmed):
+                    # The SDK owner's stop has already completed or faulted.
+                    # Inform the frozen client before releasing the session.
+                    message = '真机状态读取超时或结果未确认，本次会话已结束。'
+                    if control._stop_unverified:
+                        message += ' 停止状态未确认，请在现场核对。'
+                    try:
+                        await websocket.send_json(dict(v=1,type='connection_rejected',
+                            reason='backend_fault',message=message))
+                        await websocket.close(code=4410,reason='real_state_read_unconfirmed')
+                    except (WebSocketDisconnect, OSError, RuntimeError):
+                        pass
             finally:
                 with anyio.CancelScope(shield=True):
                     async with app.state.teleop_owner_lock:
                         if app.state.teleop_owner is owner_token:
                             app.state.teleop_owner = None
                             session_trace.mark("owner_released")
+                            if session_ended is not None:session_ended.set()
     if session_error is not None:
         raise session_error
     if cleanup_error is not None:

@@ -50,6 +50,7 @@ export type ArmSafetySnapshot = Readonly<{
 
 export const RECOVERABLE_FAULTS = new Set([
   'workspace_violation',
+  'grasp_workspace',
   'ik_unreachable',
   'ik_singular',
   'joint_safety_window',
@@ -82,6 +83,7 @@ export class ArmPanel {
   readonly armButton: HTMLButtonElement;
   readonly stopButton: HTMLButtonElement;
   readonly vrButton: HTMLButtonElement;
+  readonly arButton: HTMLButtonElement;
 
   private armed = false;
   private eligible = false;
@@ -108,6 +110,9 @@ export class ArmPanel {
   private vrStarting = false;
   private vrAllowed = true;
   private vrActive = false;
+  private arAllowed = false;
+  private arSelected = false;
+  private homeAllowed = true;
   private readonly armLabel: HTMLElement;
   private readonly stopLabel: HTMLElement;
   private runtimeArmLabel = '解锁仿真';
@@ -117,6 +122,7 @@ export class ArmPanel {
     private readonly sendControl: SendControl,
     onEnterVR: () => void = () => {},
     private readonly onSafetyChange: (snapshot: ArmSafetySnapshot) => void = () => {},
+    onEnterAR: () => void = () => {},
   ) {
     container.classList.add('command-actions');
     container.innerHTML = `
@@ -132,6 +138,9 @@ export class ArmPanel {
       <button class="command-button command-button--vr" type="button">
         ${vrIcon()}<span>进入 VR</span>
       </button>
+      <button class="command-button command-button--ar" type="button" hidden disabled>
+        ${vrIcon()}<span>进入现场 AR</span>
+      </button>
     `;
 
     this.prepareButton = requireButton(container, '.command-button--prepare');
@@ -140,13 +149,17 @@ export class ArmPanel {
     this.armButton = requireButton(container, '.command-button--arm');
     this.stopButton = requireButton(container, '.command-button--stop');
     this.vrButton = requireButton(container, '.command-button--vr');
+    this.arButton = requireButton(container, '.command-button--ar');
     this.armLabel = requireElement(this.armButton, 'span');
     this.stopLabel = requireElement(this.stopButton, 'span');
 
     this.armButton.addEventListener('click', () => this.requestArm('desktop'));
     this.stopButton.addEventListener('click', () => this.requestStopOrReset('desktop'));
     this.vrButton.addEventListener('click', () => {
-      if (!this.automationActive && (this.vrAllowed || this.vrActive)) onEnterVR();
+      if (!this.vrButton.disabled) onEnterVR();
+    });
+    this.arButton.addEventListener('click', () => {
+      if (!this.arButton.disabled) onEnterAR();
     });
   }
 
@@ -379,22 +392,50 @@ export class ArmPanel {
 
   setVRStatus(status: XRSessionStatus): void {
     const label = requireElement(this.vrButton, 'span');
+    const arLabel = requireElement(this.arButton, 'span');
     this.vrStarting = status.state === 'starting';
     this.vrActive = status.state === 'active';
-    this.vrButton.disabled = this.automationActive || this.vrStarting || (!this.vrAllowed&&!this.vrActive);
-    this.vrButton.dataset.state = status.state;
+    this.arSelected = (status.state === 'starting' || status.state === 'active') && status.mode === 'immersive-ar';
+    this.syncXRButtons();
+    this.vrButton.dataset.state = this.arSelected ? 'idle' : status.state;
+    this.arButton.dataset.state = this.arSelected ? status.state : 'idle';
     this.vrButton.title = status.state === 'error' ? status.message : '';
-    label.textContent = status.state === 'starting'
+    label.textContent = this.arSelected ? '进入 VR' : status.state === 'starting'
       ? '正在进入 VR'
       : status.state === 'active'
         ? '退出 VR'
         : '进入 VR';
-    if(status.state==='starting'&&status.message)label.textContent=status.message;
+    arLabel.textContent = '进入现场 AR';
+    if (this.arSelected) {
+      arLabel.textContent = status.state === 'starting' ? status.message ?? '正在进入 AR' : '退出 AR';
+    }
+    if (!this.arSelected && status.state==='starting' && status.message) label.textContent=status.message;
   }
 
   setVRAllowed(allowed:boolean):void {
+    if (this.vrAllowed === allowed) return;
     this.vrAllowed=allowed;
     this.syncButtonState();
+  }
+
+  setARAllowed(allowed: boolean): void {
+    if (this.arAllowed === allowed) return;
+    this.arAllowed = allowed;
+    this.syncXRButtons();
+  }
+
+  setHomeAllowed(allowed: boolean): void {
+    if (this.homeAllowed === allowed) return;
+    this.homeAllowed = allowed;
+    this.syncButtonState();
+  }
+
+  private syncXRButtons(): void {
+    this.vrButton.disabled = this.automationActive || this.vrStarting || this.arSelected
+      || (!this.vrAllowed && !this.vrActive);
+    this.arButton.hidden = !this.arAllowed && !this.arSelected;
+    this.arButton.disabled = this.automationActive || this.vrStarting
+      || (this.vrActive ? !this.arSelected : !this.arAllowed);
   }
 
   requestXRPrimaryAction(): boolean {
@@ -480,7 +521,7 @@ export class ArmPanel {
       this.requestDisarm(source);
       return;
     }
-    if (this.segmentedCandidate || this.preparationRequired) {
+    if (!this.homeAllowed || this.segmentedCandidate || this.preparationRequired) {
       this.requestDisarm(source);
       return;
     }
@@ -593,7 +634,7 @@ export class ArmPanel {
       this.stopLabel.textContent = '离线演练运行中';
       this.stopButton.disabled = true;
       this.stopButton.title = '请使用离线演练面板停止';
-      this.vrButton.disabled = true;
+      this.syncXRButtons();
       this.publishSafetyChange();
       return;
     }
@@ -663,12 +704,13 @@ export class ArmPanel {
       this.stopButton.disabled = true;
     } else {
       const stopped = this.mode === 'DISARMED' || (!this.armed && this.mode === 'READY');
-      const canRequestHome = !this.isStopPending && !this.preparationRequired && !this.segmentedCandidate && stopped && !this.isArmPending && this.connected && !this.gripPressed;
+      const canRequestHome = this.homeAllowed && !this.isStopPending && !this.preparationRequired
+        && !this.segmentedCandidate && stopped && !this.isArmPending && this.connected && !this.gripPressed;
       this.stopLabel.textContent = canRequestHome ? '回到 Home' : '停止';
       this.stopButton.disabled = false;
     }
     this.stopButton.title = this.resetFeedback ?? this.homeFeedback ?? '';
-    this.vrButton.disabled = this.vrStarting || (!this.vrAllowed&&!this.vrActive);
+    this.syncXRButtons();
     this.publishSafetyChange();
   }
 

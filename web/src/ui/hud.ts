@@ -30,9 +30,14 @@ export interface RobotHudState {
   preparationRequired?: boolean;
   preparationUnlocked?: boolean;
   poseFollow?: boolean;
+  armSweep?: boolean;
+  gripXYZ?: boolean;
 }
 
 export class Hud {
+  private xrInputState: XRSessionStatus['state'] = 'idle';
+  private armSweep = false;
+  private gripXYZ = false;
   readonly sceneContainer: HTMLElement;
   readonly actionContainer: HTMLElement;
   readonly rehearsalBanner: HTMLElement;
@@ -64,7 +69,6 @@ export class Hud {
 
   constructor(root: Element) {
     root.classList.add('operator-console');
-    if (root instanceof HTMLElement) root.style.paddingTop = '44px';
     root.innerHTML = `
       <header class="top-bar">
         <div class="brand-lockup">
@@ -156,7 +160,10 @@ export class Hud {
   }
 
   setXRInputState(state: XRSessionStatus['state']): void {
-    this.inputHelpValue.textContent = state === 'active' ? XR_INPUT_HELP
+    this.xrInputState = state;
+    this.inputHelpValue.textContent = state === 'active' ? (this.gripXYZ
+      ? '按住右 Grip 平移，松开保持 · 左 X 打开、Y 闭合 · 右摇杆切姿态' : this.armSweep
+      ? '按住右 Grip 扫动 · 松开 Grip 后长按右扳机自转 · 左 X 打开、Y 闭合 · 右摇杆切姿态' : XR_INPUT_HELP)
       : state === 'starting' ? 'VR 输入切换中，请保持鼠标左键和手柄 Grip 松开'
       : DESKTOP_INPUT_HELP;
   }
@@ -225,7 +232,14 @@ export class Hud {
   }
 
   setRobotState(state: RobotHudState): void {
-    this.targetControlValue.textContent = state.poseFollow
+    if (this.armSweep !== (state.armSweep === true) || this.gripXYZ !== (state.gripXYZ === true)) {
+      this.armSweep = state.armSweep === true;
+      this.gripXYZ = state.gripXYZ === true;
+      this.setXRInputState(this.xrInputState);
+    }
+    this.targetControlValue.textContent = this.gripXYZ ? 'VR 按住 Grip · XYZ 1:1 跟随 · 松开保持' : this.armSweep
+      ? 'VR 按住 Grip · 前方半圆跟随 · 松开保持'
+      : state.poseFollow
       ? 'VR 单按Grip跟随/再按结束 · 平移1:1 / 工具局部朝向1:1'
       : state.targetControl
       ? `分段候选 · 未真机验收 · ${readableTargetControl(state.targetControl)}`
@@ -315,6 +329,7 @@ export function readableFault(fault: string | null): string {
     position_initial_not_stable: '起始姿态尚未稳定',
     position_endpoint_error: '目标到位误差超出当前容差',
     position_session_expired: '本次持按时限已到，请松开后重新操作',
+    position_input_expired: '手柄输入超时',
     pvat_reference_limit: '本段轨迹触及范围限制，停止已确认，请重新准备',
     pvat_tcp_region: '本段位移超出计算区域，停止已确认，请重新准备',
     pvat_joint_region: '本段关节变化超出计算区域，停止已确认，请重新准备',
@@ -324,6 +339,7 @@ export function readableFault(fault: string | null): string {
     control_overrun: '控制周期连续超时',
     invalid_numeric: '控制数据包含无效数值',
     workspace_violation: '目标超出工作空间',
+    grasp_workspace: '夹爪超出仿真工作区，停止确认后可按 B 复位',
     joint_limit: '目标超出关节限制',
     joint_safety_window: '目标超出仿真关节安全范围',
     ik_joint_jump: '逆解关节变化过大',

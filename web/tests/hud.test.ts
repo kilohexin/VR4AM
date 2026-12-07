@@ -72,7 +72,7 @@ describe('Chinese simulator HUD', () => {
     expect(getComputedStyle(hud.rehearsalBanner).top).toBe('0px');
     expect(getComputedStyle(hud.rehearsalBanner).left).toBe('0px');
     expect(getComputedStyle(hud.rehearsalBanner).right).toBe('0px');
-    expect(getComputedStyle(document.querySelector('.operator-console')!).paddingTop).toBe('44px');
+    expect(styles).toMatch(/\.operator-console\s*\{[^}]*--status-strip-height:\s*44px;[^}]*padding-top:\s*var\(--status-strip-height\)/s);
     expect(document.querySelector('.offline-rehearsal-rail')).toBeNull();
     expect(hud.settingsContainer).toBeInstanceOf(HTMLElement);
     expect(hud.settingsContainer.nextElementSibling).toBe(hud.diagnosticsContainer);

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type {TeleopFrameSource} from '../appFrameForwarding';
 import {
   PROTOCOL_VERSION,
+  supportsArmSweepAR,
   type Pose,
   type Quat,
   type RobotStateMessage,
@@ -17,6 +18,7 @@ import {
 import {RobotStateBuffer} from '../robot/robotState';
 import type {ArmSafetySnapshot} from '../ui/armPanel';
 import type {XRPresentationSample} from '../xr/session';
+import {ArCornerPreview, EMPTY_AR_CLAW, type ArClawPreview, type ArWorkspaceBounds} from './arCornerPreview';
 import {ControllerHints} from './controllerHints';
 import {DesktopOrbitCamera} from './desktopOrbitCamera';
 import {DesktopInputScheduler} from './desktopInputScheduler';
@@ -112,6 +114,7 @@ export class SimulationScene {
   readonly camera: THREE.PerspectiveCamera;
 
   private readonly scene = new THREE.Scene();
+  private readonly sceneBackground = new THREE.Color(0x07131e);
   private readonly robotVisualRoot = new THREE.Group();
   private readonly grid = new THREE.GridHelper(4, 40, 0x1f839f, 0x183245);
   private readonly targetMarker = new THREE.Group();
@@ -126,6 +129,10 @@ export class SimulationScene {
   private readonly controllerQuaternion = new THREE.Quaternion(...DESKTOP_CONTROLLER_QUATERNION);
   private offlineController: OfflineControllerSample | null = null;
   private readonly vrSafetyPanel: VrSafetyPanel;
+  private arPreview: ArCornerPreview | null = null;
+  private arClawPreview: ArClawPreview = EMPTY_AR_CLAW;
+  private arWorkspaceBounds: ArWorkspaceBounds | null = null;
+  private arFeedback: RobotRuntimeSummary['arFeedback'];
   private readonly controllerHints: ControllerHints;
   private readonly workspacePlacement = new WorkspacePlacementController(window.localStorage);
   private armSafetyState: ArmSafetySnapshot = {
@@ -161,8 +168,9 @@ export class SimulationScene {
     private readonly container: HTMLElement,
     private readonly options: SimulationSceneOptions,
   ) {
-    this.renderer = new THREE.WebGLRenderer({antialias: true, powerPreference: 'high-performance'});
+    this.renderer = new THREE.WebGLRenderer({alpha: true, antialias: true, powerPreference: 'high-performance'});
     this.renderer.xr.enabled = true;
+    this.renderer.setClearAlpha(1);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -174,7 +182,7 @@ export class SimulationScene {
     this.camera = new THREE.PerspectiveCamera(38, 1, 0.01, 50);
     this.orbitCamera = new DesktopOrbitCamera(this.renderer.domElement, this.camera);
 
-    this.scene.background = new THREE.Color(0x07131e);
+    this.scene.background = this.sceneBackground;
     this.robotVisualRoot.name = 'robot-visual-root';
     this.scene.add(this.robotVisualRoot);
     this.createEnvironment();
@@ -204,6 +212,21 @@ export class SimulationScene {
   resetConnection(): void {
     this.options.stateBuffer.reset();
     this.clockAnchor.reset();
+    this.setArClawPreview(EMPTY_AR_CLAW);
+    this.setArWorkspaceBounds(null);
+  }
+
+  setArClawPreview(value: ArClawPreview): void {
+    this.arClawPreview = {...value};
+  }
+
+  setArWorkspaceBounds(value: ArWorkspaceBounds | null): void {
+    this.arWorkspaceBounds = value ? {
+      min_m: [...value.min_m],
+      max_m: [...value.max_m],
+      sweep_xy_m: value.sweep_xy_m?.map(point => [...point]),
+    } : null;
+    this.arPreview?.setWorkspaceBounds(this.arWorkspaceBounds);
   }
 
   setOfflineController(sample: OfflineControllerSample | null): void {
@@ -245,16 +268,21 @@ export class SimulationScene {
 
   setArmSafetyState(snapshot: ArmSafetySnapshot): void {
     this.armSafetyState = snapshot;
-    this.vrSafetyPanel.update(snapshot, this.questControllerSupported, this.runtimeSummary);
+    this.refreshSafetyPanel();
   }
 
   setQuestControllerSupport(supported: boolean | null): void {
     this.questControllerSupported = supported;
-    this.vrSafetyPanel.update(this.armSafetyState, supported, this.runtimeSummary);
+    this.refreshSafetyPanel();
   }
 
   setRuntimeSummary(summary: RobotRuntimeSummary): void {
     this.runtimeSummary = summary;
+    this.refreshSafetyPanel();
+  }
+
+  private refreshSafetyPanel(): void {
+    const summary = this.arPreview ? {...this.runtimeSummary, arFeedback: this.arFeedback} : this.runtimeSummary;
     this.vrSafetyPanel.update(this.armSafetyState, this.questControllerSupported, summary);
   }
 
@@ -270,7 +298,7 @@ export class SimulationScene {
     this.orbitCamera.reset();
   }
 
-  async startXR(session: XRSession, loop: XRFrameRequestCallback): Promise<void> {
+  async startXR(session: XRSession, loop: XRFrameRequestCallback, mode?: 'immersive-ar'): Promise<void> {
     if (!this.started) throw new Error('Simulation scene is not running');
     this.desktopInput.setXROwned(true);
     if (this.animationHandle !== null) cancelAnimationFrame(this.animationHandle);
@@ -278,11 +306,13 @@ export class SimulationScene {
     this.vrSafetyPanel.setVisible(false);
     this.controllerHints.setVisible(false);
     await this.renderer.xr.setSession(session);
-    this.workspacePlacement.beginSession();
+    const ar = mode === 'immersive-ar';
+    if (ar) this.startArPreview();
+    else this.workspacePlacement.beginSession();
     this.renderer.setAnimationLoop(loop);
-    this.controllerHints.setVisible(true);
+    this.controllerHints.setVisible(!ar);
     this.vrSafetyPanel.setVisible(true);
-    this.targetMarker.visible = true;
+    this.targetMarker.visible = !ar;
   }
 
   async stopXR(): Promise<void> {
@@ -290,8 +320,10 @@ export class SimulationScene {
     try {
       await this.renderer.xr.setSession(null);
     } finally {
+      if (this.arPreview) this.stopArPreview();
       this.workspacePlacement.endSession();
       this.robotVisualRoot.position.set(0, 0, 0);
+      this.robotVisualRoot.rotation.y = 0;
       this.controllerHints.setVisible(false);
       this.vrSafetyPanel.setVisible(false);
       this.targetMarker.visible = false;
@@ -306,7 +338,12 @@ export class SimulationScene {
   }
 
   updateXRPresentation(sample: XRPresentationSample, nowMs: number): void {
+    if (this.arPreview) {
+      this.arPreview.updateHead(sample.arHead ?? null, sample.left, nowMs);
+      return;
+    }
     this.controllerHints.update(sample.left, sample.right);
+    if (sample.workspaceYaw !== undefined) this.robotVisualRoot.rotation.y=sample.workspaceYaw;
     const adjustable = (
       this.armSafetyState.phase === 'locked'
       || this.armSafetyState.phase === 'stopped'
@@ -330,6 +367,7 @@ export class SimulationScene {
   renderXR(nowMs: number): void {
     if (!this.started) return;
     this.updateScene(nowMs);
+    this.arPreview?.render(this.renderer);
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -344,6 +382,7 @@ export class SimulationScene {
     this.vrSafetyPanel.setVisible(false);
     this.controllerHints.setVisible(false);
     this.controllerHints.dispose();
+    if (this.arPreview) this.stopArPreview();
     this.vrSafetyPanel.dispose();
     disposeObjectResources(this.scene);
     this.renderer.dispose();
@@ -360,17 +399,55 @@ export class SimulationScene {
 
   private updateScene(nowMs: number): void {
     const nowNs = this.clockAnchor.estimate(nowMs);
-    if (this.robotModel && nowNs !== null) {
-      const sample = this.options.stateBuffer.sample(nowNs);
-      if (sample) {
-        this.robotModel.setJointAngles(sample.state.actual_q, sample.state.backend);
-        this.robotModel.setGripper(sample.state.gripper);
-        this.robotVisualRoot.updateMatrixWorld(true);
+    const sample = (this.robotModel || this.arPreview) && nowNs !== null
+      ? this.options.stateBuffer.sample(nowNs) : null;
+    const arSample = this.arPreview && supportsArmSweepAR(sample?.state) ? sample : null;
+    if (this.arPreview) {
+      this.arPreview.updateTelemetry(arSample?.state ?? null, arSample ? this.arClawPreview : EMPTY_AR_CLAW);
+      const feedback = !arSample ? 'waiting' : arSample.stale ? 'stale' : 'live';
+      if (feedback !== this.arFeedback) {
+        this.arFeedback = feedback;
+        this.refreshSafetyPanel();
       }
     }
+    if (this.robotModel && sample && (!this.arPreview || arSample)) {
+      this.robotModel.setJointAngles(sample.state.actual_q, sample.state.backend);
+      this.robotModel.setGripper(sample.state.gripper);
+      if (!this.arPreview) this.robotVisualRoot.updateMatrixWorld(true);
+    }
 
-    this.targetMarker.position.copy(this.controllerPosition);
-    this.targetMarker.quaternion.copy(this.controllerQuaternion);
+    if (!this.arPreview) {
+      this.targetMarker.position.copy(this.controllerPosition);
+      this.targetMarker.quaternion.copy(this.controllerQuaternion);
+    }
+  }
+
+  private startArPreview(): void {
+    this.arPreview = new ArCornerPreview(this.vrSafetyPanel.sprite);
+    this.arFeedback = 'waiting';
+    this.scene.add(this.arPreview.root);
+    if (this.robotModel) this.arPreview.modelSlot.add(this.robotModel.group);
+    this.arPreview.setWorkspaceBounds(this.arWorkspaceBounds);
+    this.scene.background = null;
+    this.renderer.setClearAlpha(0);
+    this.renderer.shadowMap.enabled = false;
+    this.robotVisualRoot.visible = false;
+    this.grid.visible = false;
+    this.refreshSafetyPanel();
+  }
+
+  private stopArPreview(): void {
+    if (!this.arPreview) return;
+    if (this.robotModel) this.robotVisualRoot.add(this.robotModel.group);
+    this.arPreview.restore();
+    this.arPreview = null;
+    this.arFeedback = undefined;
+    this.scene.background = this.sceneBackground;
+    this.renderer.setClearAlpha(1);
+    this.renderer.shadowMap.enabled = true;
+    this.robotVisualRoot.visible = true;
+    this.grid.visible = true;
+    this.refreshSafetyPanel();
   }
 
   private sendDesktopFrame(nowMs: number): void {
@@ -407,7 +484,7 @@ export class SimulationScene {
       model.setJointAngles(LM3_HOME_Q);
       model.group.scale.setScalar(1);
       model.group.position.set(0, 0, 0);
-      this.robotVisualRoot.add(model.group);
+      (this.arPreview?.modelSlot ?? this.robotVisualRoot).add(model.group);
     } catch (error) {
       if (this.started) this.options.onError(modelLoadErrorMessage(error));
     }

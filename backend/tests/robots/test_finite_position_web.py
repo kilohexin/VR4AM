@@ -14,15 +14,389 @@ def profile():
     return s,c,clock
 
 
-async def make(authorize=lambda:None):
+async def make(authorize=lambda:None,**profile_options):
     from app.robots.finite_position_web import RealFinitePositionAdapter
     s,c,clock=profile()
     async def factory(ip):
         assert ip==s.ip
         return c
     a=RealFinitePositionAdapter(s,client_factory=factory,position_model=c.model,
-        authorize=authorize,clock=clock.now_ns,sleep=clock.sleep)
+        authorize=authorize,clock=clock.now_ns,sleep=clock.sleep,**profile_options)
     return a,c,clock
+
+
+@pytest.mark.parametrize('outside_workspace',[False,True])
+async def test_no_return_continuous_connection_stays_locked_until_a_checks_ready_pose(outside_workspace):
+    from app.control.robot_control import LatestVRFrame,RobotControl
+    from app.recording.noop import NoopRecorder
+    from app.schemas.messages import TeleopMode,VRFrame
+
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    if outside_workspace:
+        client.kin_data['actual_tcp_pose']['x']=adapter.settings.startup_tcp_max_m[0]+.006
+    control=RobotControl(backend=adapter,latest=LatestVRFrame(),clock=clock,recorder=NoopRecorder(),
+        prepare_on_arm=True,explicit_preparation=True)
+    try:
+        await adapter.connect()
+        await control.connect()
+        assert control.mode is TeleopMode.READY
+        control.latest.publish(VRFrame(v=1,type='vr_frame',session_id='quest-test',seq=1,client_mono_ms=1,
+            tracking_valid=True,visibility='visible',
+            right=dict(p=[0,0,0],q=[0,0,0,1],grip=False,trigger=0)),clock.now_ns())
+        await control.tick()
+        await control.arm()
+        assert control._preparation_unlocked() and control.finite_position_session is None
+        reason=('arm_blocked_by_preflight:tcp_outside_startup_envelope' if outside_workspace
+                else 'arm_prepare_failed:saved_ready_pose_mismatch')
+        with pytest.raises(RuntimeError,match=reason):
+            await control.prepare()
+        assert control.mode is not TeleopMode.ARMED and control.finite_position_session is None
+        assert not client.write_calls
+    finally:
+        await adapter.disconnect()
+
+
+async def test_real_sweep_display_does_not_requery_a_known_finished_task():
+    from app.robots.base import StopReason
+    from tests.robots.fake_lebai import FakeLebaiClient
+
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    client.running_motion=71
+    client.motion_state='FINISHED'
+    original=client.get_motion_state
+
+    async def slow_repeat(motion_id):
+        clock.advance_ms(205)
+        return await original(motion_id)
+
+    async def stop_with_retained_id():
+        await FakeLebaiClient.stop_move(client)
+
+    client.stop_move=stop_with_retained_id
+    try:
+        await adapter.connect()
+        assert client.read_calls.count('get_motion_state')==1
+        client.get_motion_state=slow_repeat
+        clock.advance_ms(20)
+        await adapter.get_state()
+        assert adapter._snapshot.captured_ns==clock.now_ns()
+        assert adapter._snapshot.motion_state=='FINISHED'
+        assert client.read_calls.count('get_motion_state')==1
+        assert not adapter._snapshot_calls.unknown_methods
+        client.get_motion_state=original
+        client.running_motion=72
+        await adapter.get_state()
+        assert client.read_calls.count('get_motion_state')==2
+        adapter._begin_motion_epoch()
+        await adapter.get_state()
+        assert client.read_calls.count('get_motion_state')==3
+        await adapter.stop(StopReason.DISCONNECT)
+        assert client.read_calls.count('get_motion_state')>3
+        assert adapter._stop_transaction.confirmed
+        assert client.write_calls==[('stop_move',)]
+    finally:
+        await adapter.disconnect()
+
+
+async def test_real_sweep_display_does_not_replace_motion_feedback_in_following_window():
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    try:
+        await adapter.connect()
+        binding=adapter.bind_position_generation(1)
+        sample=await adapter._read_snapshot(read_purpose='position_progress')
+        adapter._publish_sweep_display(binding,sample)
+        adapter.position_busy=True
+        reads=len(client.read_calls)
+        clock.advance_ms(125.)
+        shown=await adapter.get_state()
+        assert shown.robot_sample_mono_ns==sample.captured_ns
+        assert adapter._snapshot is sample and len(client.read_calls)==reads
+
+        clock.advance_ms(175.)
+        shown=await adapter.get_state()
+        assert shown.robot_sample_mono_ns==clock.now_ns() and len(client.read_calls)>reads
+        assert adapter._snapshot is sample
+    finally:
+        adapter.position_busy=False
+        await adapter.disconnect()
+
+
+@pytest.mark.parametrize('state_case',['idle','early_idle','moving','paused','foreign_task','foreign_during_recheck','foreign_same_pose'])
+async def test_real_sweep_rechecks_a_confirmed_stop_after_idle_feedback_shift(state_case):
+    from app.robots.base import StopReason
+
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    try:
+        await adapter.connect()
+        await adapter.stop(StopReason.FAULT)
+        transaction=adapter._stop_transaction
+        assert transaction.confirmed
+        if state_case=='early_idle':
+            # Match the B-stop trace: the old window has less than 300 ms
+            # remaining and the latest IDLE sample just crosses the TCP limit.
+            prior_window=transaction.verification_started_ns
+            remaining=prior_window+adapter._stop_verification_ns-clock.now_ns()
+            assert 0<remaining<300_000_000
+            client.kin_data['actual_tcp_pose']['x'] += .000505
+        else:
+            clock.advance_ms(15000)
+        if state_case not in ('foreign_same_pose','early_idle'):
+            client.kin_data['actual_joint_pose'][0] += .0017
+            client.kin_data['actual_tcp_pose']['x'] += .00114
+        if state_case=='moving':
+            client.kin_data['actual_joint_speed'][0] = .03
+        elif state_case=='paused':
+            client.robot_state='PAUSED'
+        elif state_case in ('foreign_task','foreign_same_pose'):
+            client.running_motion=71
+            client.motion_state='FINISHED'
+        elif state_case=='foreign_during_recheck':
+            async def foreign_after_first_sample(_read_started):
+                client.running_motion=71
+                client.motion_state='FINISHED'
+                await clock.sleep(.02)
+            adapter._wait_for_next_stop_sample=foreign_after_first_sample
+        reads=len(client.read_calls)
+        if state_case in ('idle','early_idle'):
+            await adapter.stop(StopReason.GRIP_RELEASED)
+            assert transaction.confirmed and adapter._latched_fault is None
+            if state_case=='early_idle':
+                assert transaction.verification_started_ns>prior_window
+                assert clock.now_ns()-transaction.stable_since_ns>=300_000_000
+        else:
+            with pytest.raises(BackendCommandError,match='stop_incomplete'):
+                await adapter.stop(StopReason.GRIP_RELEASED)
+            assert not transaction.confirmed and adapter._latched_fault=='stop_incomplete'
+        assert transaction is adapter._stop_transaction and len(client.read_calls)>reads
+        assert client.write_calls==[('stop_move',)]
+    finally:
+        await adapter.disconnect()
+
+
+async def test_real_sweep_already_stopped_idle_gap_only_revokes_local_control():
+    from app.control.robot_control import LatestVRFrame, RobotControl
+    from app.recording.noop import NoopRecorder
+    from app.robots.base import StopReason
+    from app.schemas.messages import TeleopMode, VRFrame
+
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    control=RobotControl(backend=adapter,latest=LatestVRFrame(),clock=clock,recorder=NoopRecorder())
+    try:
+        await adapter.connect();await control.connect()
+        await adapter.stop(StopReason.HOME)
+        assert adapter._stop_transaction.confirmed
+        frame=VRFrame(v=1,type='vr_frame',session_id='quest-test',seq=1,client_mono_ms=1,
+                      tracking_valid=True,visibility='visible',right=dict(p=[0,0,0],q=[0,0,0,1],grip=False,trigger=0))
+        control.latest.publish(frame,clock.now_ns())
+        before=len(client.read_calls)
+        clock.advance_ms(350)
+        await control.tick()
+        assert control.mode is TeleopMode.DISARMED and not control._fault
+        assert len(client.read_calls)==before and client.write_calls==[('stop_move',)]
+    finally:
+        await adapter.disconnect()
+
+
+async def test_real_sweep_logs_kinematics_window_inside_the_owned_snapshot():
+    import asyncio
+    from time import perf_counter_ns
+
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    await adapter.connect()
+    kin=client.get_kin_data
+    tcp=client.get_tcp
+    returned=asyncio.Event()
+    native={}
+
+    async def measured_kinematics():
+        native["start"]=perf_counter_ns()
+        result=await kin()
+        native["end"]=perf_counter_ns()
+        returned.set()
+        return result
+
+    async def later_tcp():
+        await returned.wait()
+        await asyncio.sleep(.01)
+        clock.advance_ms(15)
+        return await tcp()
+
+    client.get_kin_data=measured_kinematics
+    client.get_tcp=later_tcp
+    try:
+        captured=clock.now_ns()
+        sample=await adapter._read_snapshot(read_purpose="position_progress")
+        timing=sample.diagnostic_timing
+        assert timing["acquired_ns"] <= timing["kinematics_started_ns"] <= native["start"]
+        assert native["end"] <= timing["kinematics_completed_ns"] < timing["completed_ns"]
+        assert sample.captured_ns==captured
+        assert sample.read_completed_ns-captured==15_000_000
+        assert not client.write_calls
+    finally:
+        await adapter.disconnect()
+
+
+async def test_real_sweep_does_not_complete_a_stop_started_after_display_sampling(monkeypatch):
+    from app.control.robot_control import LatestVRFrame,RobotControl
+    from app.recording.noop import NoopRecorder
+    from app.schemas.messages import TeleopMode
+
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    try:
+        await adapter.connect()
+        control=RobotControl(backend=adapter,latest=LatestVRFrame(),clock=clock,recorder=NoopRecorder())
+        control.machine.mode=TeleopMode.HOLD
+        binding=adapter.bind_position_generation(1)
+        sample=await adapter._read_snapshot(read_purpose='position_progress')
+        adapter._publish_sweep_display(binding,sample)
+
+        async def recording_yields_to_stop(_message):
+            control.machine.stale()
+            control._pending_stop_completion=True
+            control._advance_control_generation()
+
+        monkeypatch.setattr(control,'_record_state_message',recording_yields_to_stop)
+        await control.state_message()
+        assert control._pending_stop_completion and control.machine.mode is TeleopMode.STALE
+
+        async def record_only(_message):
+            pass
+
+        monkeypatch.setattr(control,'_record_state_message',record_only)
+        reads=len(client.read_calls)
+        await control.state_message()
+        assert len(client.read_calls)>reads
+        assert not control._pending_stop_completion and control.machine.mode is TeleopMode.DISARMED
+    finally:
+        await adapter.disconnect()
+
+
+async def test_real_sweep_stop_read_timeout_is_not_hidden_by_terminal_task_cache():
+    import asyncio
+    from app.robots.base import StopReason
+    from tests.robots.fake_lebai import FakeLebaiClient
+
+    adapter,client,_=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    client.running_motion=71
+    client.motion_state='FINISHED'
+    await adapter.connect()
+
+    async def blocked_task_state(_motion_id):
+        await asyncio.Event().wait()
+
+    async def stop_with_retained_id():
+        await FakeLebaiClient.stop_move(client)
+
+    client.get_motion_state=blocked_task_state
+    client.stop_move=stop_with_retained_id
+    try:
+        with pytest.raises(BackendCommandError,match='^sdk_timeout:get_motion_state$'):
+            await adapter.stop(StopReason.DISCONNECT)
+        assert adapter._snapshot_calls.unknown_methods=={'get_motion_state'}
+        assert adapter._latched_fault=='stop_unverified'
+        with pytest.raises(BackendCommandError,match='^snapshot_rpc_result_unknown$'):
+            await adapter.stop(StopReason.SHUTDOWN)
+        assert client.write_calls==[('stop_move',)]
+    finally:
+        await adapter.disconnect()
+
+
+async def test_real_sweep_stop_samples_fit_original_window_with_parallel_field_reads():
+    import asyncio
+    from app.robots.base import StopReason
+
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=True)
+    client._position_towardj_available=lambda:True
+    await adapter.connect()
+    active=0
+    maximum=0
+
+    def delayed(read):
+        async def query():
+            nonlocal active, maximum
+            first=active==0
+            active+=1
+            maximum=max(maximum,active)
+            try:
+                await asyncio.sleep(0)
+                if first:
+                    clock.advance_ms(23)
+                return await read()
+            finally:
+                active-=1
+        return query
+
+    for name in ('get_robot_state','get_estop_reason','get_kin_data','get_tcp','get_claw','get_running_motion'):
+        setattr(client,name,delayed(getattr(client,name)))
+
+    try:
+        await adapter.stop(StopReason.DISCONNECT)
+        assert maximum==6
+        assert adapter._stop_transaction.confirmed
+        assert not adapter._latched_fault
+        assert client.write_calls==[('stop_move',)]
+        assert adapter._stop_verification_ns==500_000_000
+        assert adapter._stop_rpc_timeout_s==1
+    finally:
+        await adapter.disconnect()
+
+
+@pytest.mark.parametrize('continuous,reply_ms,stationary,expected', [
+    (True, 422, True, None),
+    (True, 999, True, None),
+    (True, 1001, True, 'sdk_timeout:stop_move'),
+    (True, 422, False, 'stop_incomplete'),
+    (False, 422, True, 'sdk_timeout:stop_move'),
+])
+async def test_real_web_stop_waits_for_receipt_then_verifies_feedback(continuous,reply_ms,stationary,expected):
+    from app.robots.base import StopReason
+
+    adapter,client,clock=await make(allow_vr=True,arm_sweep=True,continuous_sweep=continuous)
+    client._position_towardj_available=lambda:True
+    events=[]
+    original=client.stop_move
+
+    async def delayed_stop():
+        await original()
+        clock.advance_ms(reply_ms)
+        if not stationary:
+            client.robot_state='MOVING'
+
+    async def record(row,_stamp):
+        events.append(row)
+
+    adapter._event_callback=record
+    client.stop_move=delayed_stop
+    try:
+        await adapter.connect()
+        if expected is None:
+            await adapter.stop(StopReason.FAULT)
+        else:
+            with pytest.raises(BackendCommandError,match=f'^{expected}$'):
+                await adapter.stop(StopReason.FAULT)
+        assert client.write_calls==[('stop_move',)]
+        result=next(row for row in events if row['kind']=='stop_diagnostics')
+        assert result['rpc_calls'][0]['timeout_ms']==(1000 if continuous else 200)
+        if expected and expected.startswith('sdk_timeout'):
+            assert result['samples']==[] and adapter._latched_fault=='stop_unverified'
+        else:
+            assert result['verification_deadline_ns']-result['verification_started_ns']==500_000_000
+            assert result['samples']
+            if expected is None:
+                assert result['samples'][-1]['observed_ns']-result['stable_since_ns']>=300_000_000
+                assert result['outcome']=='confirmed' and adapter._latched_fault is None
+            else:
+                assert result['outcome']=='failed' and adapter._latched_fault=='stop_incomplete'
+    finally:
+        await adapter.disconnect()
 
 
 async def test_real_selector_natural_arrival_and_explicit_identity():
@@ -81,6 +455,60 @@ async def test_actual_native_boundary_rechecks_age_after_scope_check_cost():
         assert not result.entered and result.reason=='position_snapshot_expired'
         assert c.write_calls==[]
     finally:await a.disconnect()
+
+
+@pytest.mark.parametrize('changed_before_write', [False, True])
+async def test_sweep_read_only_planning_does_not_repeat_full_identity_guard(changed_before_write):
+    from app.robots.finite_position_web import RealFinitePositionAdapter
+    from scripts.run_finite_position_web import WebWindow, WindowClient
+
+    s, c, clock = profile()
+    scans = 0
+    changed = False
+    entry_scans = []
+    move = c.movej
+
+    async def checked_move(*args):
+        entry_scans.append(scans)
+        return await move(*args)
+
+    c.movej = checked_move
+
+    def identity():
+        nonlocal scans
+        scans += 1
+        if changed:
+            raise ValueError('position_web_identity_changed')
+
+    window = WebWindow(identity, clock=clock.now_ns, arm_sweep=True)
+
+    async def factory(ip):
+        return WindowClient(c, window)
+
+    a = RealFinitePositionAdapter(s, client_factory=factory, position_model=c.model,
+        authorize=window.check, allow_vr=True, arm_sweep=True, clock=clock.now_ns, sleep=clock.sleep)
+    try:
+        await a.connect()
+        a.bind_position_generation(1)
+        scans = 0
+        intent = PositionIntent('xr-finite-test', 1, 1, clock.now_ns(), 'held', (1., 0., 0.))
+        plan = await a.plan_step(intent, authorize=lambda:None)
+        assert scans == 0
+        assert window.native_entries['kinematics_inverse'] == 1
+        assert window.native_entries['kinematics_forward'] == 5
+        changed = changed_before_write
+        result = await a.execute_step(plan, before_entry=lambda:None,
+            monitor_authorize=lambda:None, on_entered=lambda:None)
+        assert result.complete is not changed_before_write
+        assert window.native_entries['movej'] == int(not changed_before_write)
+        assert window.native_entries['stop_move'] == 0
+        assert entry_scans == ([] if changed_before_write else [1])
+        if changed_before_write:
+            assert scans == 1
+        else:
+            assert scans > 1
+    finally:
+        await a.disconnect()
 
 
 async def test_claw_final_boundary_keeps_one_hundred_ms_feedback_limit():

@@ -29,6 +29,42 @@ def test_only_native_pose_presentation_gets_longer_read_budget():
         setattr(a,flag,True)
 
 
+def test_fixed_grasp_progress_read_budget_leaves_stop_and_preflight_intact():
+    a=rig()
+    a.position_pose_follow_vr=False
+    a.position_fixed_grasp_vr=True
+    assert a._snapshot_read_timeout_ns('state')==1_000_000_000
+    assert a._snapshot_read_timeout_ns('position_progress')==500_000_000
+    for purpose in ('preflight','stop_verification'):
+        assert a._snapshot_read_timeout_ns(purpose)==300_000_000
+    a._docker_native=False
+    assert a._snapshot_read_timeout_ns('position_progress')==300_000_000
+
+
+def test_active_sweep_publishes_cached_feedback_without_refreshing_capture_time():
+    a=rig()
+    a.position_fixed_grasp_vr=True
+    a.position_arm_sweep_vr=True
+    a.position_busy=True
+    a._disconnecting=False
+    a._latched_fault=None
+    a._pump.fault=None
+    a._motion_calls=NS(unknown_methods=set())
+    sample=NS(read_purpose='position_progress',captured_ns=100)
+    a._docker_display_sample=(a._client,a.position_binding,a._pump.generation,sample)
+    a._state_message_from_snapshot=lambda current: current.captured_ns
+    a._clock=lambda:350_000_000
+    assert a._cached_docker_state()==100
+    a._clock=lambda:500_000_100
+    assert a._cached_docker_state() is None
+    a._clock=lambda:350_000_000
+    a.position_busy=False
+    assert a._cached_docker_state() is None
+    a.position_busy=True
+    a._snapshot_calls.unknown_methods={'get_tcp'}
+    assert a._cached_docker_state() is None
+
+
 async def test_known_finished_idle_task_is_not_polled_on_every_display_frame(monkeypatch):
     a=rig();read=AsyncMock(return_value='FINISHED')
     monkeypatch.setattr(RealFinitePositionAdapter,'_read_retained_task_state',read)

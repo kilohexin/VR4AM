@@ -169,3 +169,35 @@ async def test_websocket_receives_stop_while_explicit_preparation_is_pending():
         finish.set()
         if not task.done():task.cancel()
         await asyncio.gather(task,return_exceptions=True)
+
+
+async def test_real_disarm_fault_does_not_end_the_receiver_or_acknowledge_success():
+    from app.api.teleop_ws import _receive_messages
+    from app.robots.base import BackendCommandError
+    from fastapi import WebSocketDisconnect
+
+    messages = iter([
+        dict(v=1,type='disarm',request_id='B'),
+        dict(v=1,type='ping',request_id='after-B'),
+    ])
+    sent = []
+
+    async def receive():
+        message = next(messages, None)
+        if message is None:
+            raise WebSocketDisconnect()
+        return message
+
+    async def send(message):
+        sent.append(message)
+
+    async def disarm():
+        control._stop_unverified = True
+        raise BackendCommandError('stop_incomplete')
+
+    control = SimpleNamespace(disarm=disarm, _stop_unverified=False,
+        backend=SimpleNamespace(position_real_continuous_sweep=True))
+    socket = SimpleNamespace(app=SimpleNamespace(state=object()), receive_json=receive, send_json=send)
+    await _receive_messages(socket, control, asyncio.Event(), asyncio.Lock())
+    assert control._stop_unverified
+    assert [message['type'] for message in sent] == ['pong']

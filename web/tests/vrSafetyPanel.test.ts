@@ -26,6 +26,21 @@ const state = (phase: ArmSafetyPhase): ArmSafetySnapshot => ({
 } as const);
 
 describe('VR safety presentation', () => {
+  it('describes Grip input expiry without implying a controller or distance fault', () => {
+    const expired = {...state('fault'), mode:'DISARMED' as const, fault:'position_input_expired'};
+    expect(describeVrSafety(expired, true)).toMatchObject({
+      title:'手柄输入超时', instruction:'跟随已中断，保持 Grip 松开', tone:'red',
+    });
+    expect(describeVrSafety({...expired, stopPending:true}, true).instruction)
+      .toBe('正在确认停止，保持 Grip 松开');
+  });
+
+  it('labels the AR corner with the real feedback source', () => {
+    const summary: RobotRuntimeSummary = {backend:'LEBAI',realRobotMode:'control',
+      actualTcp:null,gripper:null,latencyMs:null,hardwareVerified:false,arFeedback:'live'};
+    expect(describeVrSafety(state('armed'),true,summary).statusLine).toBe('现场 AR · 真机反馈 · 姿态同步');
+    expect(describeVrSafety(state('armed'),true,summary).footer).toContain('预览夹爪，松键发送');
+  });
   it('explains the stopped entry state without presenting it as a fault',()=>{
     expect(describeVrSafety({...state('stopped'),mode:'DISARMED'},true)).toMatchObject({
       title:'等待重新解锁',tone:'muted',instruction:expect.stringContaining('右手 A'),

@@ -37,6 +37,16 @@ it('sends finite Docker spin only when advertised and releases without a transla
  expect(r.root.textContent).toContain('8 mm');
 });
 
+it('shows the real sweep as headset-only and disables desktop motion and claw',()=>{
+ const r=rig('real');
+ r.panel.update({...state,backend:'LEBAI',finite_position:{policy:'finite_position_web',
+  phase:'ready',generation:1,entered_steps:0,motion_id:null,reason:null,
+  hardware_verified:false,arm_sweep:true}},true,0);
+ expect(r.find('[data-joystick]').disabled).toBe(true);
+ expect(r.find('[data-claw="open"]').disabled).toBe(true);
+ expect(r.root.textContent).toContain('在头显中按住右 Grip 操作');
+});
+
 it('uses a visible progressive Docker opening rate and holds the selected opening on release',()=>{
  const r=rig(true);const s:RobotStateMessage={...state,backend:'LEBAI_DOCKER',finite_position:{policy:'finite_position_docker',phase:'ready',generation:1,
   entered_steps:0,motion_id:null,reason:null,hardware_verified:false}};

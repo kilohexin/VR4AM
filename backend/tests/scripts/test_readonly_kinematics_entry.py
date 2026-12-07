@@ -207,7 +207,7 @@ def test_main_keyboard_interrupt_saves_report_before_loop_closes(context, monkey
     assert not result['complete'] and result['error'] == 'interrupted'
 
 
-@pytest.mark.parametrize('change', ['entry', 'extension', 'missing', 'already_loaded'])
+@pytest.mark.parametrize('change', ['entry', 'extension', 'missing', 'already_loaded', 'search_location'])
 def test_unbound_native_source_is_rejected_without_import(context, monkeypatch, change):
     from types import SimpleNamespace
     entry, _, _ = context
@@ -217,7 +217,8 @@ def test_unbound_native_source_is_rejected_without_import(context, monkeypatch, 
             return None
         if name == 'lebai_sdk':
             origin = package / ('other.py' if change == 'entry' else '__init__.py')
-            return SimpleNamespace(origin=str(origin), submodule_search_locations=[str(package)])
+            location = package.with_name('other') if change == 'search_location' else package
+            return SimpleNamespace(origin=str(origin), submodule_search_locations=[str(location)])
         origin = package / ('other.pyd' if change == 'extension' else 'lebai_sdk.pyd')
         loader = entry.importlib.machinery.ExtensionFileLoader(name, str(origin))
         return SimpleNamespace(origin=str(origin), loader=loader)
@@ -226,6 +227,23 @@ def test_unbound_native_source_is_rejected_without_import(context, monkeypatch, 
         monkeypatch.setitem(entry.sys.modules, 'lebai_sdk', object())
     with pytest.raises(ValueError):
         entry.verify_sdk_source()
+
+
+def test_bound_native_source_accepts_equivalent_package_location(context, monkeypatch):
+    from types import SimpleNamespace
+    entry, _, _ = context
+    package = (entry.ROOT / '.venv/Lib/site-packages/lebai_sdk').resolve()
+    alias = package / '..' / package.name
+
+    def resolve(name, paths):
+        if name == 'lebai_sdk':
+            return SimpleNamespace(origin=str(alias/'__init__.py'), submodule_search_locations=[str(alias)])
+        origin = str(package/'lebai_sdk.pyd')
+        return SimpleNamespace(origin=origin,
+            loader=entry.importlib.machinery.ExtensionFileLoader(name, origin))
+
+    monkeypatch.setattr(entry.importlib.machinery.PathFinder, 'find_spec', resolve)
+    entry.verify_sdk_source()
 
 
 def test_cli_process_exits_with_stubborn_fake_connection(context, tmp_path):

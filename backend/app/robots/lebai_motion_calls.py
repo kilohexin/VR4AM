@@ -19,14 +19,14 @@ class OwnedMotionCalls:
         if self.unknown_methods:
             raise RuntimeError('motion_rpc_result_unknown')
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout_s
+        deadline = None if timeout_s is None else loop.time() + timeout_s
         record = dict(method=method, entered=False, outcome='not_started',
             remote_result_unknown=False, timeout_s=timeout_s,
             started_monotonic_s=loop.time(), abandon_reason=None)
         self.last[method] = record
 
         async def invoke():
-            if loop.time() >= deadline:
+            if deadline is not None and loop.time() >= deadline:
                 record['abandon_reason'] = 'deadline'
                 raise TimeoutError
             if revoked():
@@ -46,7 +46,7 @@ class OwnedMotionCalls:
         task.add_done_callback(completed)
         try:
             while not task.done():
-                remaining = deadline - loop.time()
+                remaining = .005 if deadline is None else deadline - loop.time()
                 if remaining <= 0:
                     record['abandon_reason'] = 'deadline'
                     raise TimeoutError
@@ -57,7 +57,7 @@ class OwnedMotionCalls:
                 # interrupted remotely. This is not a realtime timing bound.
                 await asyncio.wait({task}, timeout=min(.005, remaining))
             result = task.result()
-            if loop.time() >= deadline:
+            if deadline is not None and loop.time() >= deadline:
                 record['abandon_reason'] = 'deadline'
                 raise TimeoutError
             # Completion may have raced revocation after the last pending

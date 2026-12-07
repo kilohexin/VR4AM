@@ -43,6 +43,16 @@ describe('RobotStateBuffer', () => {
     expect(buffer.sample(101_000_001)).toEqual({state: only, stale: true});
   });
 
+  it('ages cached feedback by capture time even when new envelopes continue arriving', () => {
+    const buffer = new RobotStateBuffer();
+    const first = {...state(60_000_000, 1, .4), robot_sample_mono_ns: 30_000_000};
+    buffer.push(first);
+    buffer.push({...first, server_mono_ns: 140_000_000, mode: 'HOLD', gripper: .6});
+    expect(buffer.sample(140_000_000)).toMatchObject({stale:true, state:{mode:'HOLD', gripper:.6}});
+    buffer.push({...state(150_000_000, 2, .6), robot_sample_mono_ns: 140_000_000});
+    expect(buffer.sample(140_000_000)).toMatchObject({stale:false, state:{actual_q:[2,2,2,2,2,2]}});
+  });
+
   it('interpolates joint and gripper values between the latest samples', () => {
     const buffer = new RobotStateBuffer();
     buffer.push(state(0, 0, 0));

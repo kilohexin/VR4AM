@@ -17,6 +17,7 @@ from app.robots.lebai_motion_calls import OwnedMotionCalls
 from app.robots.lebai_snapshot_calls import OwnedSnapshotCalls
 
 from app.config import TELEOP_SINGULARITY_GUARD_RAD, LebaiSettings
+from app.control.finite_position_types import INPUT_NS
 from app.robots.base import (
     BackendCommandError,
     BackendPreflight,
@@ -103,6 +104,9 @@ class LebaiSnapshot:
     raw_running_motion: object | None = None
     motion_state: str | None = None
     diagnostic_timing: dict[str, object] | None = None
+    claw_amplitude_percent: float | None = None
+    claw_hold_on: bool | None = None
+    claw_request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -162,7 +166,9 @@ class RealLebaiAdapter:
     _motion_stop_rpc_method = "stop_move"
     _stop_rpc_timeout_s = .2
     _stop_verification_ns = 500_000_000
+    _recheck_confirmed_stop_after_idle_shift = False
     _stop_blocking_motion_methods = frozenset({'move_pvat', 'set_claw'})
+    _gripper_reply_timeout_s: float | None = .20
     _immediate_stop_latch_methods = frozenset({'move_pvat'})
 
     def __init__(
@@ -201,6 +207,7 @@ class RealLebaiAdapter:
         self._stop_episode_id = 0
         self._gripper_revocation_generation = 0
         self._gripper_active = 0
+        self._claw_feedback_request_id: str | None = None
         self._sdk_request_id = 0
         self._pvat_request_id_in_flight: int | None = None
         self._sdk_diagnostic_tasks: set[asyncio.Task[None]] = set()
@@ -383,6 +390,7 @@ class RealLebaiAdapter:
             if not connected:
                 raise BackendCommandError("robot_disconnected")
             self._client = client
+            self._claw_feedback_request_id = None
             self._capabilities = detect_capabilities(client)
             snapshot = await self._read_snapshot(read_purpose="connection")
             require_current()
@@ -498,26 +506,37 @@ class RealLebaiAdapter:
         if not self._pump.running:
             raise BackendCommandError("preflight_not_ready")
 
-    async def set_gripper(self, value: float) -> None:
+    async def set_gripper(
+        self, value: float, *, report_preflight: Callable[[BackendPreflight], Awaitable[None]] | None = None,
+        request_id: str | None = None,
+    ) -> None:
         self._require_control()
         self._gripper_active += 1
         try:
-            await self._set_gripper_owned(value)
+            await self._set_gripper_owned(value, report_preflight=report_preflight, request_id=request_id)
         finally:
             self._gripper_active -= 1
 
-    async def _set_gripper_owned(self, value: float) -> None:
+    async def _set_gripper_owned(
+        self, value: float, *, report_preflight: Callable[[BackendPreflight], Awaitable[None]] | None = None,
+        request_id: str | None = None,
+    ) -> None:
         gripper_generation = self._gripper_revocation_generation
         client = self._client
         if client is None:
             raise BackendCommandError("robot_disconnected")
-        if not self._preflight_ready:
+        if report_preflight is None and not self._preflight_ready:
             raise BackendCommandError("preflight_not_ready")
         generation = self._pump.generation
         read_floor = self._snapshot_read_sequence
         self._require_gripper_authority()
         snapshot = await self._read_snapshot(read_purpose="gripper")
         self._require_gripper_authority()
+        if report_preflight is not None:
+            preflight = await self._apply_preflight(snapshot)
+            await report_preflight(preflight)
+            if not preflight.ready:
+                raise BackendCommandError(f"preflight_not_ready:{preflight.reason}")
         boundary_fault = self._motion_boundary_fault(snapshot)
         if boundary_fault is not None:
             self._preflight_ready = False
@@ -557,6 +576,8 @@ class RealLebaiAdapter:
                 self._check_known_snapshot_fault(client, generation)
                 # New health cannot erase a known fault or extend this
                 # request's original read lifetime while it waits for the lock.
+                if report_preflight is not None and not 0 <= self._clock()-snapshot.captured_ns < INPUT_NS:
+                    raise BackendCommandError("position_snapshot_expired")
                 self._ensure_command_snapshot_fresh(snapshot)
                 current = self._dispatch_snapshot(client, generation, read_floor)
                 boundary_fault = self._motion_boundary_fault(current)
@@ -572,24 +593,34 @@ class RealLebaiAdapter:
         async with self._sdk_lock:
             require_dispatch()
             sdk_entered = False
+            sdk_entered_ns = None
 
             async def send_if_authorized() -> None:
-                nonlocal sdk_entered
                 # Recheck inside the owned task, before SDK entry.
                 require_dispatch()
                 try:
-                    sdk_entered = True
-                    await client.set_claw(gripper.max_force_percent, amplitude)
+                    await self._call_gripper_write(client,gripper.max_force_percent,amplitude,mark_entered)
+                except GripperCommandRevoked:
+                    raise
                 except TimeoutError:
                     raise
                 except Exception:
                     raise BackendCommandError("sdk_call_failed:set_claw") from None
 
+            def mark_entered():
+                nonlocal sdk_entered, sdk_entered_ns
+                sdk_entered = True
+                sdk_entered_ns = self._clock()
+                self._claw_feedback_request_id = request_id
+
             def revoked():
-                try:
-                    self._require_gripper_authority()
-                except GripperCommandRevoked:
-                    return True
+                # With receipt-owned claw commands, a button release can
+                # prevent future writes without abandoning the finite target.
+                if not sdk_entered or self._gripper_reply_timeout_s is not None:
+                    try:
+                        self._require_gripper_authority()
+                    except GripperCommandRevoked:
+                        return True
                 return (client is not self._client or bool(self._disconnecting)
                     or self._stop_lock.locked() or not self._preflight_ready
                     or self._latched_fault is not None
@@ -597,13 +628,16 @@ class RealLebaiAdapter:
                     or gripper_generation != self._gripper_revocation_generation)
 
             try:
-                await self._motion_calls.call('set_claw', send_if_authorized, .20,
+                await self._motion_calls.call('set_claw', send_if_authorized, self._gripper_reply_timeout_s,
                     revoked=revoked, entered=lambda: sdk_entered)
             except TimeoutError:
                 call = self._motion_calls.last.get('set_claw', {})
                 if (not call.get('entered', True)
                         and call.get('abandon_reason') == 'authority_revoked'):
                     raise GripperCommandRevoked('gripper_command_authority_changed') from None
+                if (self._gripper_reply_timeout_s is None and call.get('entered')
+                        and call.get('abandon_reason') == 'authority_revoked'):
+                    raise BackendCommandError('claw_receipt_unknown_after_revoke') from None
                 raise BackendCommandError("sdk_timeout:set_claw") from None
             finally:
                 if 'set_claw' in self._motion_calls.unknown_methods:
@@ -617,7 +651,15 @@ class RealLebaiAdapter:
                     # Preserve any existing arm-motion stop obligation. The
                     # arm stop RPC has no verified claw cancellation semantics.
                 self._schedule_sdk_diagnostic(dict(kind='gripper_rpc_ownership',
+                    request_id=request_id, sdk_entered_ns=sdk_entered_ns,
+                    sdk_result_observed_ns=self._clock(),
+                    sdk_force_percent=gripper.max_force_percent if sdk_entered else None,
+                    sdk_amplitude_percent=amplitude if sdk_entered else None,
                     **self._motion_calls.snapshot()))
+
+    async def _call_gripper_write(self, client, force, amplitude, mark_entered):
+        mark_entered()
+        await client.set_claw(force,amplitude)
 
     async def stop(self, reason: StopReason) -> None:
         self._observer_window.release_all()
@@ -790,6 +832,8 @@ class RealLebaiAdapter:
         diagnostics["verification_deadline_ns"] = started_ns + self._stop_verification_ns
         diagnostics["stable_since_ns"] = stable_since_ns
         stable_anchor: LebaiSnapshot | None = transaction.stable_anchor
+        confirmed_anchor = stable_anchor if self._recheck_confirmed_stop_after_idle_shift and transaction.confirmed else None
+        rechecking_idle_shift = False
         try:
             while True:
                 read_started_ns = self._clock()
@@ -797,8 +841,13 @@ class RealLebaiAdapter:
                     emit_kinematics=False, read_purpose="stop_verification",
                 )
                 now_ns = self._clock()
+                foreign_task = (confirmed_anchor is not None and snapshot.raw_running_motion not in (
+                    None,0,confirmed_anchor.raw_running_motion))
+                idle = snapshot.robot_state is BackendState.IDLE
                 stationary = (
                     max(abs(value) for value in snapshot.actual_qd) <= 0.02
+                    and not foreign_task
+                    and (idle or not rechecking_idle_shift)
                     and (
                         snapshot.raw_robot_state.strip().upper()
                         if isinstance(snapshot.raw_robot_state, str)
@@ -816,11 +865,25 @@ class RealLebaiAdapter:
                     tcp_drift = math.dist(
                         snapshot.actual_tcp.p, stable_anchor.actual_tcp.p,
                     )
-                    stationary = (
-                        stationary
-                        and joint_drift <= _STOP_JOINT_DRIFT_RAD
-                        and tcp_drift <= _STOP_TCP_DRIFT_M
-                    )
+                    shifted = joint_drift > _STOP_JOINT_DRIFT_RAD or tcp_drift > _STOP_TCP_DRIFT_M
+                    if (shifted and stationary and idle and self._recheck_confirmed_stop_after_idle_shift
+                            and transaction.confirmed and not transaction.unresolved
+                            and self._latched_fault is None and not self._motion_calls.unknown_methods):
+                        # A confirmed stop can be followed by another check
+                        # before its original deadline expires. A fresh idle
+                        # anchor needs a full verification window either way.
+                        # Reuse the same receipt and motion epoch.
+                        diagnostics['prior_verification_started_ns'] = started_ns
+                        transaction.verification_started_ns = started_ns = now_ns
+                        transaction.stable_since_ns = stable_since_ns = None
+                        transaction.stable_anchor = stable_anchor = None
+                        transaction.confirmed = False
+                        rechecking_idle_shift = True
+                        diagnostics['verification_started_ns'] = started_ns
+                        diagnostics['verification_deadline_ns'] = started_ns+self._stop_verification_ns
+                        joint_drift = tcp_drift = 0.
+                    else:
+                        stationary = stationary and not shifted
                 diagnostics["samples"].append({
                     "captured_ns": snapshot.captured_ns,
                     "read_requested_ns": snapshot.read_requested_ns,
@@ -849,6 +912,9 @@ class RealLebaiAdapter:
                     elif (now_ns - stable_since_ns >= 300_000_000
                           and (transaction.confirmed or now_ns - started_ns < self._stop_verification_ns)):
                         if self._motion_calls.unknown_methods & self._stop_blocking_motion_methods:
+                            diagnostics['arm_stationary_feedback_confirmed'] = True
+                            diagnostics['blocking_unknown_methods'] = sorted(
+                                self._motion_calls.unknown_methods & self._stop_blocking_motion_methods)
                             await self._fail_unverified_stop(diagnostics=diagnostics)
                             raise BackendCommandError("stop_unverified")
                         self._motion_accepted = False
@@ -862,7 +928,7 @@ class RealLebaiAdapter:
                     transaction.stable_anchor = None
                     diagnostics["stable_since_ns"] = None
                     transaction.confirmed = False
-                if now_ns - started_ns >= self._stop_verification_ns:
+                if foreign_task or now_ns - started_ns >= self._stop_verification_ns:
                     self._latched_fault = "stop_incomplete"
                     await self._fail_unverified_stop(
                         diagnostics=diagnostics,
@@ -975,6 +1041,13 @@ class RealLebaiAdapter:
             require_finished_idle=True,
         )
 
+    async def _call_joint_move(self, client, args, before_entry, require_current):
+        async def send():
+            require_current()
+            before_entry()
+            return await client.movej(*args)
+        return await asyncio.wait_for(send(), timeout=.20)
+
     async def _move_to_joint_pose(
         self,
         target_q: JointVector,
@@ -984,7 +1057,11 @@ class RealLebaiAdapter:
         failure: str,
         authorize: Callable[[], None] | None = None,
         require_finished_idle: bool = False,
-    ) -> None:
+        acceleration_limit: float | None = None,
+        validate_progress: Callable[[LebaiSnapshot, int], None] | None = None,
+        settled_feedback: Callable[[LebaiSnapshot], bool] | None = None,
+        stable_joint_drift_rad: float | None = None,
+    ) -> JointVector:
         client = self._client
         owner = self._snapshot_calls
         if client is None:
@@ -1027,6 +1104,8 @@ class RealLebaiAdapter:
                 self._begin_motion_epoch()
                 speed = min(options.max_speed_radps, self.settings.control.max_joint_speed_radps)
                 acceleration = self.settings.control.max_joint_acceleration_radps2
+                if acceleration_limit is not None:
+                    acceleration = min(acceleration, acceleration_limit)
                 self._sdk_request_id += 1
                 lifecycle.update({
                     'kind': 'sdk_request_lifecycle', 'method': 'movej',
@@ -1036,17 +1115,13 @@ class RealLebaiAdapter:
                     'evidence_scope': 'local_sdk_call_not_remote_execution',
                 })
                 try:
-                    async def send_recovery_if_current():
+                    def mark_entered():
                         nonlocal sdk_entered
-                        require_current()
                         self._begin_motion_epoch()
                         sdk_entered = True
                         self._motion_accepted = True
-                        return await client.movej(list(target_q), acceleration, speed, 0., 0.)
-                    motion_id = await asyncio.wait_for(
-                        send_recovery_if_current(),
-                        timeout=0.20,
-                    )
+                    motion_id = await self._call_joint_move(
+                        client, (list(target_q), acceleration, speed, 0., 0.), mark_entered, require_current)
                     lifecycle.update(rpc_outcome='returned', motion_id=motion_id)
                 except _RecoveryRevoked:
                     lifecycle.update(rpc_outcome='not_started', revocation_reason='recovery_request_revoked')
@@ -1069,10 +1144,12 @@ class RealLebaiAdapter:
         except _RecoveryRevoked:
             raise
         except TimeoutError:
-            await stop_owned()
+            if sdk_entered or prior_motion_needs_stop:
+                await stop_owned()
             raise BackendCommandError("sdk_timeout:movej") from None
         except Exception:
-            await stop_owned()
+            if sdk_entered or prior_motion_needs_stop:
+                await stop_owned()
             raise BackendCommandError("sdk_call_failed:movej") from None
         finally:
             # Existing bounded best-effort recording. No logging await before
@@ -1080,6 +1157,8 @@ class RealLebaiAdapter:
             if lifecycle:
                 self._schedule_sdk_diagnostic(lifecycle)
         started_ns = self._clock()
+        stable_joint_limit = (min(.00001,options.position_tolerance_rad*.01)
+                              if stable_joint_drift_rad is None else stable_joint_drift_rad)
         stable_since_ns: int | None = None
         stable_anchor_q: JointVector | None = None
         stabilizing = False
@@ -1087,16 +1166,20 @@ class RealLebaiAdapter:
             require_current()
             snapshot = await self._read_snapshot(read_purpose="joint_move")
             require_current()
+            if validate_progress is not None:
+                validate_progress(snapshot, motion_id)
             async with self._sdk_lock:
                 require_current()
                 try:
                     async def read_recovery_state_if_current():
                         require_current()
                         return await client.get_motion_state(motion_id)
-                    motion_state = await asyncio.wait_for(
-                        read_recovery_state_if_current(),
-                        timeout=0.20,
-                    )
+                    if validate_progress is None:
+                        motion_state = await asyncio.wait_for(read_recovery_state_if_current(), timeout=.20)
+                    else:
+                        motion_state = await self._timed(
+                            'get_motion_state', read_recovery_state_if_current, {},
+                            timeout_error='sdk_timeout:get_motion_state')
                     require_current()
                 except _RecoveryRevoked:
                     raise
@@ -1111,6 +1194,10 @@ class RealLebaiAdapter:
             if str(motion_state).upper() in {"ERROR", "FAILED", "CANCELLED"}:
                 raise BackendCommandError(failure)
             now_ns = self._clock()
+            # Grouped feedback is sampled somewhere between lock acquisition
+            # and read completion. Count only time between quiet read windows.
+            settle_start_ns = snapshot.read_completed_ns if settled_feedback is not None else now_ns
+            settle_end_ns = snapshot.captured_ns if settled_feedback is not None else now_ns
             position_error = max(
                 abs(actual - target)
                 for actual, target in zip(
@@ -1120,39 +1207,44 @@ class RealLebaiAdapter:
                 )
             )
             velocity = max(abs(value) for value in snapshot.actual_qd)
-            within_tolerance = (
+            arrived = (
                 position_error <= options.position_tolerance_rad
-                and velocity <= options.velocity_tolerance_radps
                 and (not require_finished_idle or (snapshot.robot_state is BackendState.IDLE
                     and str(motion_state).upper() == "FINISHED"))
             )
+            within_tolerance = (
+                arrived and velocity <= options.velocity_tolerance_radps
+                and (settled_feedback is None or settled_feedback(snapshot))
+            )
+            if (within_tolerance or (settled_feedback is not None and arrived)) and not stabilizing:
+                stabilizing = True
+                on_phase("stabilizing")
             if within_tolerance:
                 if stable_since_ns is None:
-                    stable_since_ns = now_ns
+                    stable_since_ns = settle_start_ns
                     stable_anchor_q = snapshot.actual_q
-                    stabilizing = True
-                    on_phase("stabilizing")
                 elif require_finished_idle and stable_anchor_q is not None and max(
                     abs(actual - anchor) for actual, anchor in zip(
                         snapshot.actual_q, stable_anchor_q, strict=True,
                     )
-                ) > min(0.00001, options.position_tolerance_rad * 0.01):
+                ) > stable_joint_limit:
                     # A slow crossing of the target is not settled. Reported
                     # speed may quantize to zero while joint feedback changes.
                     # Compare with a fixed window anchor, not the previous
                     # sample, so repeated small changes cannot accumulate.
-                    stable_since_ns = now_ns
+                    stable_since_ns = settle_start_ns
                     stable_anchor_q = snapshot.actual_q
                 elif (
-                    now_ns - stable_since_ns
+                    settle_end_ns - stable_since_ns
                     >= int(options.stable_seconds * 1_000_000_000)
                 ):
                     self._motion_accepted = False
-                    return
+                    assert stable_anchor_q is not None
+                    return stable_anchor_q
             else:
                 stable_since_ns = None
                 stable_anchor_q = None
-                if stabilizing:
+                if stabilizing and (settled_feedback is None or not arrived):
                     stabilizing = False
                     on_phase("homing")
             if now_ns - started_ns >= int(options.timeout_s * 1_000_000_000):
@@ -1202,6 +1294,9 @@ class RealLebaiAdapter:
 
     async def preflight(self) -> BackendPreflight:
         snapshot = await self._read_snapshot(read_purpose="preflight")
+        return await self._apply_preflight(snapshot)
+
+    async def _apply_preflight(self, snapshot: LebaiSnapshot) -> BackendPreflight:
         result = self._preflight_from_snapshot(snapshot)
         self._preflight_ready = result.ready
         if (
@@ -1218,7 +1313,9 @@ class RealLebaiAdapter:
         snapshot: LebaiSnapshot,
         *,
         allow_singular: bool = False,
+        workspace_contains: Callable[[Pose], bool] | None = None,
     ) -> BackendPreflight:
+        workspace_contains = workspace_contains or self._tcp_inside_startup_envelope
         tcp_matches = self._tcp_matches(snapshot.tcp_setting)
         reason: str | None = None
         if self._latched_fault is not None:
@@ -1237,7 +1334,7 @@ class RealLebaiAdapter:
             reason = "tcp_mismatch"
         elif not self._joints_inside_limits(snapshot.actual_q):
             reason = "joint_outside_soft_limits"
-        elif not self._tcp_inside_startup_envelope(snapshot.actual_tcp):
+        elif not workspace_contains(snapshot.actual_tcp):
             reason = "tcp_outside_startup_envelope"
         elif (
             self.settings.mode == "control"
@@ -2193,9 +2290,12 @@ class RealLebaiAdapter:
                 read_purpose=read_purpose, observer_timing=observer_timing,
             )
         except BaseException as error:
-            self._remember_snapshot_fault(
-                read, str(error) if isinstance(error, BackendCommandError) else "robot_state_stale",
-            )
+            reason = str(error) if isinstance(error, BackendCommandError) else "robot_state_stale"
+            self._remember_snapshot_fault(read, reason)
+            if read.sequence and owner.unknown_methods:
+                self._schedule_sdk_diagnostic(dict(kind="snapshot_read_failed",
+                    read_purpose=read_purpose, sequence=read.sequence, reason=reason,
+                    unknown_methods=sorted(owner.unknown_methods)))
             raise
         finally:
             owner.active -= 1
@@ -2223,7 +2323,9 @@ class RealLebaiAdapter:
                 raise BackendCommandError("snapshot_read_client_changed")
             self._snapshot_read_sequence += 1
             read.sequence = self._snapshot_read_sequence
-            self._latest_snapshot_read = read
+            install_feedback = self._snapshot_installs_motion_feedback(read_purpose)
+            if install_feedback:
+                self._latest_snapshot_read = read
             performance_timing["acquired_ns"] = sample_performance_ns()
             captured_ns = self._clock()
             sdk_lock_wait_ms = (captured_ns - read_requested_ns) / 1_000_000
@@ -2231,7 +2333,11 @@ class RealLebaiAdapter:
             fields = await self._read_snapshot_input_fields(client, latencies, deadline_ns,
                 read_purpose=read_purpose, include_raw_kinematics=include_raw_kinematics)
             raw_state, raw_estop, raw_kin, raw_tcp, raw_claw, raw_running = fields['values']
+            claw_request_id = self._claw_feedback_request_id
             raw_kinematics = fields['raw_kinematics']
+            if fields.get('kinematics_window') is not None:
+                (performance_timing["kinematics_started_ns"],
+                 performance_timing["kinematics_completed_ns"]) = fields['kinematics_window']
             robot_state = map_robot_state(raw_state)
             running_motion = _running_motion(raw_running)
             motion_state = None
@@ -2257,6 +2363,8 @@ class RealLebaiAdapter:
             raise BackendCommandError("invalid_sdk_pose")
         if not isinstance(raw_claw, Mapping):
             raise BackendCommandError("invalid_sdk_claw")
+        amplitude = _finite_claw_value(raw_claw.get("amplitude"))
+        hold_on = raw_claw.get("hold_on")
         snapshot = LebaiSnapshot(
             captured_ns=captured_ns,
             read_requested_ns=read_requested_ns,
@@ -2292,7 +2400,10 @@ class RealLebaiAdapter:
             target_tcp=_pose_field(raw_kin, "target_tcp_pose"),
             actual_flange=_pose_field(raw_kin, "actual_flange_pose"),
             tcp_setting=pose_from_lebai(raw_tcp),
-            gripper=self._gripper_from_claw(raw_claw),
+            gripper=self._gripper_from_amplitude(amplitude),
+            claw_amplitude_percent=amplitude,
+            claw_hold_on=hold_on if isinstance(hold_on, bool) else None,
+            claw_request_id=claw_request_id,
             running_motion=running_motion,
             sdk_latencies_ms=latencies,
             raw_robot_state=raw_state,
@@ -2303,7 +2414,9 @@ class RealLebaiAdapter:
             diagnostic_timing=performance_timing,
         )
         self._before_snapshot_install(snapshot, read)
-        self._snapshot = snapshot
+        install_feedback = install_feedback and self._snapshot_installs_motion_feedback(read_purpose)
+        if install_feedback:
+            self._snapshot = snapshot
         read.snapshot = snapshot
         fault = self._runtime_motion_fault(snapshot)
         if fault is None and not self._tcp_matches(snapshot.tcp_setting):
@@ -2312,7 +2425,7 @@ class RealLebaiAdapter:
             self._remember_snapshot_fault(read, fault)
         # A queued/in-flight old read must not replace current public evidence.
         # The previous sample may remain visible with its original generation.
-        if client is self._client and read_generation == self._pump.generation:
+        if install_feedback and client is self._client and read_generation == self._pump.generation:
             self._motion_observation = JointObservation(
                 generation=read_generation, captured_ns=snapshot.captured_ns,
                 read_completed_ns=snapshot.read_completed_ns, read_purpose=read_purpose,
@@ -2324,6 +2437,9 @@ class RealLebaiAdapter:
         if client is not self._client or read.owner is not self._snapshot_calls or read.owner.closed:
             raise BackendCommandError("snapshot_read_client_changed")
         return snapshot
+
+    def _snapshot_installs_motion_feedback(self, read_purpose: str) -> bool:
+        return True
 
     def _before_snapshot_install(self, snapshot, read):
         pass
@@ -2431,7 +2547,10 @@ class RealLebaiAdapter:
             return f"robot_state_{snapshot.robot_state.value.lower()}"
         return None
 
-    def _motion_boundary_fault(self, snapshot: LebaiSnapshot) -> str | None:
+    def _motion_boundary_fault(
+        self, snapshot: LebaiSnapshot, *, workspace_contains: Callable[[Pose], bool] | None = None,
+    ) -> str | None:
+        workspace_contains = workspace_contains or self._tcp_inside_startup_envelope
         if self._latched_fault is not None:
             return self._latched_fault
         runtime_fault = self._runtime_motion_fault(snapshot)
@@ -2441,7 +2560,7 @@ class RealLebaiAdapter:
             return "tcp_mismatch"
         if not self._joints_inside_limits(snapshot.actual_q):
             return "joint_outside_soft_limits"
-        if not self._tcp_inside_startup_envelope(snapshot.actual_tcp):
+        if not workspace_contains(snapshot.actual_tcp):
             return "tcp_outside_startup_envelope"
         if not self._capabilities.control_ready:
             return "sdk_capability_missing"
@@ -2476,6 +2595,9 @@ class RealLebaiAdapter:
             "gripper": snapshot.gripper,
             "sdk_latencies_ms": dict(snapshot.sdk_latencies_ms),
         }
+        if getattr(self, 'position_real_grasp_controls', False) is True:
+            event['claw_feedback'] = dict(request_id=snapshot.claw_request_id,
+                opening_percent=snapshot.claw_amplitude_percent, hold_on=snapshot.claw_hold_on)
         try:
             await self._event_callback(event, snapshot.captured_ns)
         except Exception:
@@ -2527,8 +2649,7 @@ class RealLebaiAdapter:
             )
         )
 
-    def _gripper_from_claw(self, claw: Mapping[str, object]) -> float:
-        amplitude = _finite_claw_value(claw.get("amplitude"))
+    def _gripper_from_amplitude(self, amplitude: float) -> float:
         open_value = self.settings.gripper.open_amplitude_percent
         closed_value = self.settings.gripper.closed_amplitude_percent
         if open_value == closed_value:

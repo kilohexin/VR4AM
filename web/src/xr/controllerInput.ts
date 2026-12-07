@@ -31,6 +31,7 @@ export interface ControllerSample extends TrackedPoseSample {
   trigger: number;
   armButton: boolean;
   stopButton: boolean;
+  thumbstickPressed?: boolean;
   questFaceButtonsSupported: boolean;
 }
 
@@ -100,6 +101,7 @@ function readRightControllerSource(
     ...pose,
     grip: gripButton?.pressed === true || normalizeButton(gripButton?.value) >= GRIP_THRESHOLD,
     trigger: normalizeButton(triggerButton?.value),
+    thumbstickPressed: pressed(buttons[THUMBSTICK_BUTTON_INDEX]),
     armButton: questFaceButtonsSupported && pressed(buttons[ARM_BUTTON_INDEX]),
     stopButton: questFaceButtonsSupported && pressed(buttons[STOP_BUTTON_INDEX]),
     questFaceButtonsSupported,

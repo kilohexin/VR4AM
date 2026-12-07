@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Literal
 
 from app.control.coordinate_mapper import CoordinateMapper
@@ -270,6 +270,8 @@ class RobotControl:
             and received.received_ns <= self.clock.now_ns()
             and received.frame.tracking_valid
             and received.frame.visibility == "visible"
+            and (not getattr(self.backend,'position_real_grasp_controls',False)
+                 or self._real_grasp_claw_available(received))
             and (self._last_frame_id is None
                  or received.frame.session_id == self._last_frame_id[0])
             and (self.mode in {TeleopMode.ARMED,TeleopMode.HOLD} or received.frame.right.grip)
@@ -455,6 +457,8 @@ class RobotControl:
             self._latch_recording_fault()
             raise RuntimeError("arm_blocked_by_preflight:recording_unavailable")
         ensure_current()
+        if getattr(self.backend,'position_real_arm_sweep',False) is True:
+            self.backend.require_sweep_ready_pose()
         self.machine.arm()
         self._completed_stale_stop = False
         # The physical gripper may not match the released Trigger position.
@@ -489,7 +493,29 @@ class RobotControl:
             raise RuntimeError('arm_prepare_requires_fresh_grip_release')
         self._recovery_phase = 'stopping'
         motion_started = False
+        sweep_return_requested = False
         try:
+            if getattr(self.backend,'position_real_arm_sweep',False) is True:
+                self._preparation_episode = episode
+                self._recovery_phase = 'stabilizing'
+
+                def ensure_sweep_current() -> None:
+                    if (not self._preparation_is_current(episode) or episode.session_id is None
+                            or not episode.session_id.startswith('quest-')):
+                        raise RuntimeError('arm_prepare_requires_fresh_headset')
+
+                sweep_return_requested = getattr(self.backend,'sweep_prepare_enabled',False) is True
+                ensure_sweep_current()
+                if sweep_return_requested:
+                    def on_sweep_phase(phase: HomePhase) -> None:
+                        ensure_sweep_current()
+                        self._recovery_phase = phase
+
+                    await self.backend.prepare(self.prepare_options,on_sweep_phase,authorize=ensure_sweep_current)
+                    ensure_sweep_current()
+                await self._arm_without_prepare(ensure_prepared=ensure_sweep_current)
+                self._install_position_session()
+                return
             await self._stop_backend(StopReason.HOME)
             expected = RecoveryEpisode(episode.control_generation + 1, episode.session_id)
             if not self._preparation_is_current(expected):
@@ -544,13 +570,20 @@ class RobotControl:
             await self._arm_without_prepare(ensure_prepared=ensure_current)
             if self._finite_position_enabled:self._install_position_session()
         except asyncio.CancelledError:
-            if motion_started:
+            if motion_started or (sweep_return_requested and self.backend.sweep_prepare_entered):
                 await self._stop_failed_home_motion()
+            elif sweep_return_requested and self._preparation_episode is not None:
+                await self._revoke_idle_sweep_preparation()
             self._lock_after_home_failure()
             raise
         except Exception as error:
-            if motion_started:
+            if motion_started or (sweep_return_requested and self.backend.sweep_prepare_entered):
                 await self._stop_failed_home_motion()
+            elif sweep_return_requested and self._preparation_episode is not None:
+                await self._revoke_idle_sweep_preparation()
+            if sweep_return_requested:
+                await self._record_critical('sweep_prepare_failed',{
+                    'reason':str(error),'move_entered':self.backend.sweep_prepare_entered})
             self._lock_after_home_failure()
             if isinstance(error, RuntimeError) and str(error).startswith('arm_'):
                 raise
@@ -719,6 +752,7 @@ class RobotControl:
             return rejection
         reset_episode = self._recovery_episode()
         reset_fault = self._fault
+        workspace_reset = self._fixed_grasp_workspace_reset()
         try:
             state = await self.backend.get_state()
         except Exception:
@@ -742,7 +776,9 @@ class RobotControl:
                 control_generation=reset_episode.control_generation + 1,
                 session_id=reset_episode.session_id,
             )
-            await self._stop_backend(StopReason.FAULT)
+            if not await self._stop_backend(StopReason.FAULT):
+                self._recovery_phase = None
+                return FaultResetResult(False, "stop_incomplete", "无法确认仿真已停止，故障保持锁定。")
             reset_episode = expected_stop_episode
         except Exception:
             self._recovery_phase = None
@@ -763,7 +799,13 @@ class RobotControl:
             self._recovery_phase = phase
 
         try:
-            await self.backend.home(self.home_options, on_home_phase)
+            if workspace_reset:
+                if self.finite_position_session is not None:
+                    await self.finite_position_session.abort(StopReason.FAULT)
+                    self.finite_position_session = None
+                self.backend.position_busy = False
+            else:
+                await self.backend.home(self.home_options, on_home_phase)
         except asyncio.CancelledError:
             await self._stop_failed_home_motion()
             raise
@@ -976,6 +1018,8 @@ class RobotControl:
             # Recovery normally suppresses control ticks. Preparation still
             # needs the original 100-ms input lease and immediate stop revoke.
             self._preparation_episode = None
+            if await self._revoke_idle_sweep_preparation():
+                return
             await self.disarm()
             return
         if (self._disconnecting or self._disarm_in_progress
@@ -988,7 +1032,11 @@ class RobotControl:
             if phase=='executing':self.machine.observe_grip(True)
             elif phase in ('ready','draining','hold'):self.machine.observe_grip(False)
             if phase=='fault' and self._fault is None:
-                await self._enter_fault(session.view().reason or 'position_fault')
+                reason = session.view().reason
+                if reason == 'position_input_expired' and getattr(session, 'short_input_gap', False) and not session.busy:
+                    await self._pause_sweep_after_input_gap(session)
+                else:
+                    await self._enter_fault(reason or 'position_fault')
             return
         if await self._consume_grip_release():
             return
@@ -1002,6 +1050,32 @@ class RobotControl:
             await self._apply_target_update()
         except (BackendCommandError, SafetyViolation) as error:
             await self._enter_fault(str(error))
+
+    async def _pause_sweep_after_input_gap(self, session) -> None:
+        """A known stop can hand this connection back to a fresh Grip gesture."""
+        self._grip_stop_in_progress = True
+        generation = self._control_generation
+        self.machine.observe_grip(False)
+        try:
+            await session.abort(StopReason.STALE)
+            try:
+                confirmed = await self._stop_backend(StopReason.STALE)
+            except Exception:
+                return  # _stop_backend preserves failed and unknown results.
+            if (not confirmed or self._fault or self._stop_unverified or self._pending_stop_completion
+                    or self._disconnecting or self._disarm_in_progress or self._shutdown_started
+                    or self._control_generation != generation + 1 or self.finite_position_session is not session):
+                return
+            self.backend.position_busy = False
+            try:
+                self._install_position_session()
+                self.finite_position_session.inherit_grasp_after_verified_stop(session)
+                self.finite_position_session.require_gap_release(session.headset_session)
+            except Exception:
+                self.finite_position_session = None
+                self._latch_backend_fault('position_binding_unavailable')
+        finally:
+            self._grip_stop_in_progress = False
 
     async def _consume_grip_release(self) -> bool:
         count = self.latest.grip_release_count
@@ -1131,6 +1205,13 @@ class RobotControl:
         disconnect_stop_completed = self._disconnect_stop_pending_frame
         self._disconnect_stop_pending_frame = False
         now_ns = self.clock.now_ns()
+        if (self.machine.mode is TeleopMode.DISARMED and self._last_frame_id is None
+                and self._preparation_unlock is None and self._position_idle_deadline_rebase()
+                and (not 0 <= now_ns - received.received_ns < VR_FRAME_STALE_MS * 1_000_000
+                     or not received.frame.tracking_valid or received.frame.visibility != 'visible')):
+            idle_proof = getattr(self.backend, 'sweep_prepare_idle_without_motion', None)
+            if callable(idle_proof) and idle_proof():
+                return
         if received.received_ns > now_ns:
             # A different clock epoch or backwards clock cannot grant freshness.
             self._last_sample_age_ms = None
@@ -1150,6 +1231,16 @@ class RobotControl:
         ):
             return
         if (age_ms>=VR_FRAME_STALE_MS or not received.frame.tracking_valid or received.frame.visibility!='visible'):
+            real_idle=getattr(self.backend,'real_sweep_idle_after_confirmed_stop',None)
+            if self._position_idle_deadline_rebase() and callable(real_idle) and real_idle():
+                # Only local authority changes. This epoch's stop was already
+                # verified, and there has been no subsequent actuator work.
+                if self.machine.mode==TeleopMode.READY or self._preparation_unlock is not None:
+                    self.machine.disarm();self._last_frame_id=None
+                    self._advance_control_generation()
+                    if not await self._record_critical('real_sweep_idle_input_expired',{'actuator_writes':0}):
+                        self._latch_recording_fault()
+                return
             idle_proof=getattr(self.backend,'docker_idle_input_safe',None)
             if (self.machine.mode in {TeleopMode.READY,TeleopMode.DISARMED}
                     and self._preparation_unlock is None and self._position_idle_deadline_rebase()
@@ -1561,17 +1652,24 @@ class RobotControl:
 
     async def state_message(self) -> RobotStateMessage:
         """Observe, compose, record, then advance pending stop state in that order."""
-        state = await self._read_observed_state()
+        continuous_sweep = getattr(self.backend,'position_real_continuous_sweep',False) is True
+        generation = self._control_generation
+        read_for_stop = continuous_sweep and self._pending_stop_completion
+        state = await self._read_observed_state(for_stop_completion=read_for_stop)
         message = self._compose_state_message(state)
         await self._record_state_message(message)
         # Recheck live control flags after recording yields. The returned message
         # deliberately describes the state before this completion transition.
-        self._complete_pending_stop_from_state(state)
+        if not continuous_sweep or (read_for_stop and generation==self._control_generation):
+            self._complete_pending_stop_from_state(state)
         return message
 
-    async def _read_observed_state(self) -> RobotStateMessage:
+    async def _read_observed_state(self, *, for_stop_completion: bool = False) -> RobotStateMessage:
         """Read the backend and apply its fault observation to control authority."""
-        state = await self.backend.get_state()
+        if for_stop_completion:
+            state=await self.backend.get_state_for_stop_completion()
+        else:
+            state=await self.backend.get_state()
         if state.fault is not None and self._fault is None:
             self._latch_backend_fault(state.fault)
         return state
@@ -1620,18 +1718,35 @@ class RobotControl:
             if getattr(self.backend,'position_pvat_vr',False) is True:
                 from app.control.docker_pvat_session import DockerPvatOrWebSession
                 session_type=DockerPvatOrWebSession
+        if getattr(self.backend,'position_fixed_grasp_vr',False) is True:
+            from app.control.docker_grasp_session import DockerGraspSession
+            session_type=DockerGraspSession
+        options={}
+        if getattr(self.backend,'position_real_arm_sweep',False) is True:
+            from app.control.real_arm_sweep import RealArmSweepSession, RealTowardJSweepSession
+            session_type=(RealTowardJSweepSession if self.backend.position_real_continuous_sweep
+                else RealArmSweepSession)
+            options['heartbeat']=self.latest.snapshot
         self.finite_position_session=session_type(self.backend,binding,clock=self.clock.now_ns,
-            recorder=self.recorder,authorize=authorized)
+            recorder=self.recorder,authorize=authorized,**options)
 
     def accept_position_input(self,message,received_ns):
         from app.control.finite_position_types import PositionIntent
+        if message.relative_sweep is not None and getattr(self.backend,'position_arm_sweep_vr',False) is not True:
+            raise ValueError('position_sweep_not_enabled')
+        real_grasp=getattr(self.backend,'position_real_grasp_controls',False)
+        if message.grasp_pose is not None and not (getattr(self.backend,'position_fixed_grasp_vr',False) or real_grasp):
+            raise ValueError('position_grasp_not_enabled')
+        if real_grasp and message.kind=='held' and self._explicit_gripper_current is not None:
+            raise ValueError('position_grasp_claw_busy')
         if message.hand_pose is not None:
             from app.robots.finite_position_docker import DockerFinitePositionAdapter
             if (type(self.backend) is not DockerFinitePositionAdapter or not self.backend._docker_native
-                    or getattr(self.backend,'position_pose_follow_vr',False) is not True
+                    or not (getattr(self.backend,'position_pose_follow_vr',False)
+                            or getattr(self.backend,'position_fixed_grasp_vr',False))
                     or not message.session_id.startswith('xr-finite-')):
                 raise ValueError('position_pose_follow_not_enabled')
-        if message.spin and not getattr(self.backend,'position_spin_enabled',False):
+        if message.spin and message.relative_sweep is None and not getattr(self.backend,'position_spin_enabled',False):
             raise ValueError('position_spin_not_authorized')
         if message.pitch and not getattr(self.backend,'position_pitch_enabled',False):
             raise ValueError('position_pitch_not_authorized')
@@ -1641,7 +1756,7 @@ class RobotControl:
         if not self._finite_position_enabled or session is None:
             raise ValueError('position_not_prepared')
         session.offer(PositionIntent(message.session_id,message.generation,message.seq,received_ns,
-            message.kind,message.vector,message.pitch,message.spin,message.hand_pose))
+            message.kind,message.vector,message.pitch,message.spin,message.hand_pose,message.grasp_pose,message.relative_sweep))
 
     def _compose_state_message(self, state: RobotStateMessage) -> RobotStateMessage:
         """Overlay current control metadata without I/O or control transitions.
@@ -1685,8 +1800,21 @@ class RobotControl:
         from app.control.finite_position_types import PositionView
         from app.schemas.messages import FinitePositionStatus
         view=self.finite_position_session.view() if self.finite_position_session is not None else PositionView(generation=self._control_generation)
+        if (self._grip_stop_in_progress and self._fault is None
+                and getattr(self.finite_position_session,'short_input_gap',False)
+                and view.generation!=self._control_generation):
+            # Publish the already-revoked input generation during the stop,
+            # so the headset drops its outstanding gesture before handling HOLD.
+            view=replace(view,generation=self._control_generation,phase='hold',reason='position_input_expired')
         return FinitePositionStatus(**asdict(view),policy=getattr(self.backend,'position_policy','finite_position_offline'),
-            pose_follow_enabled=getattr(self.backend,'position_pose_follow_vr',False) is True,
+            arm_sweep=getattr(self.backend,'position_arm_sweep_vr',False) is True,
+            continuous_sweep=getattr(self.backend,'position_real_continuous_sweep',False) is True,
+            grip_xyz=getattr(self.backend,'position_grip_xyz_vr',False) is True,
+            grasp_pose=getattr(self.finite_position_session,'grasp_pose','side')
+                if (getattr(self.backend,'position_fixed_grasp_vr',False)
+                    or getattr(self.backend,'position_real_grasp_controls',False)) else None,
+            pose_follow_enabled=bool(getattr(self.backend,'position_pose_follow_vr',False)
+                or getattr(self.backend,'position_fixed_grasp_vr',False)),
             vr_enabled=getattr(self.backend,'position_vr_enabled',False),
             pitch_enabled=getattr(self.backend,'position_pitch_enabled',False),
             spin_enabled=getattr(self.backend,'position_spin_enabled',False),
@@ -1721,14 +1849,17 @@ class RobotControl:
             self.machine.stop_complete()
             self._advance_control_generation()
 
-    async def command_gripper(self, value: float, *, is_current: Callable[[], bool] | None = None) -> None:
+    async def command_gripper(
+        self, value: float, *, is_current: Callable[[], bool] | None = None,
+        request_id: str | None = None,
+    ) -> None:
         if self.finite_position_session is not None and self.finite_position_session.busy and not self._parallel_virtual_claw_available():
             raise RuntimeError('position_busy')
         if self._explicit_gripper_current is not None:
             raise RuntimeError('gripper_command_busy')
         self._explicit_gripper_current = is_current or (lambda: True)
         try:
-            await self._command_gripper(value)
+            await self._command_gripper(value, request_id=request_id)
         finally:
             self._explicit_gripper_current = None
 
@@ -1741,7 +1872,13 @@ class RobotControl:
         except Exception:
             return False
 
-    async def _command_gripper(self, value: float) -> None:
+    async def _command_gripper(self, value: float, *, request_id: str | None = None) -> None:
+        if (getattr(self.backend,'position_real_arm_sweep',False) is True
+                and not getattr(self.backend,'position_real_grasp_controls',False)):
+            raise RuntimeError('position_sweep_claw_not_authorized')
+        if (getattr(self.backend,'position_real_grasp_controls',False)
+                and not self._real_grasp_claw_available(self.latest.snapshot())):
+            raise RuntimeError('position_grasp_wait_for_arm_idle')
         generation = self._control_generation
         if not self._gripper_authority_is_current(generation):
             raise RuntimeError("gripper_command_requires_armed")
@@ -1759,30 +1896,37 @@ class RobotControl:
             await self.backend.command_parallel_virtual_claw(value,authorize=checked)
             self._last_gripper_sent=value;self._last_gripper_sent_ns=self.clock.now_ns()
             return
-        preflight = await self.backend.preflight()
-        if not self._gripper_authority_is_current(generation):
-            raise RuntimeError("gripper_command_authority_changed")
-        recorded = await self._record_critical(
-            "preflight_result",
-            {
-                "ready": preflight.ready,
-                "reason": preflight.reason,
-                "robot_state": preflight.robot_state.value,
-                "tcp_matches": preflight.tcp_matches,
-                "capabilities": list(preflight.capabilities),
-            },
-        )
-        if not recorded:
-            self._latch_recording_fault()
-            raise RuntimeError("gripper_command_preflight_failed:recording_unavailable")
-        if not self._gripper_authority_is_current(generation):
-            raise RuntimeError("gripper_command_authority_changed")
-        if not preflight.ready:
-            raise RuntimeError(
-                f"gripper_command_preflight_failed:{preflight.reason}"
+        async def report_preflight(preflight):
+            if not self._gripper_authority_is_current(generation):
+                raise RuntimeError("gripper_command_authority_changed")
+            recorded = await self._record_critical(
+                "preflight_result",
+                {
+                    "ready": preflight.ready,
+                    "reason": preflight.reason,
+                    "robot_state": preflight.robot_state.value,
+                    "tcp_matches": preflight.tcp_matches,
+                    "capabilities": list(preflight.capabilities),
+                },
             )
-        if not await self._try_set_gripper(value):
-            raise RuntimeError("gripper_command_authority_changed")
+            if not recorded:
+                self._latch_recording_fault()
+                raise RuntimeError("gripper_command_preflight_failed:recording_unavailable")
+            if not self._gripper_authority_is_current(generation):
+                raise RuntimeError("gripper_command_authority_changed")
+            if not preflight.ready:
+                raise RuntimeError(f"gripper_command_preflight_failed:{preflight.reason}")
+
+        owned_preflight = getattr(self.backend, 'set_gripper_with_owned_preflight', None)
+        if getattr(self.backend,'position_real_grasp_controls',False) and callable(owned_preflight):
+            try:
+                await owned_preflight(value, report_preflight, request_id=request_id)
+            except GripperCommandRevoked:
+                raise RuntimeError("gripper_command_authority_changed") from None
+        else:
+            await report_preflight(await self.backend.preflight())
+            if not await self._try_set_gripper(value):
+                raise RuntimeError("gripper_command_authority_changed")
         if not self._gripper_authority_is_current(generation):
             raise RuntimeError("gripper_command_authority_changed")
         self._last_gripper_sent = value
@@ -1798,6 +1942,15 @@ class RobotControl:
     def _parallel_virtual_claw_available(self):
         capability=getattr(self.backend,'parallel_virtual_claw_available',None)
         return callable(capability) and capability() is True
+
+    def _real_grasp_claw_available(self, received):
+        session=self.finite_position_session
+        return bool(session is not None and session.phase=='ready' and not session.busy
+                    and session.switch is None and session.gate.released
+                    and received is not None and received.frame.session_id.startswith('quest-')
+                    and 0<=self.clock.now_ns()-received.received_ns<100_000_000
+                    and received.frame.tracking_valid and received.frame.visibility=='visible'
+                    and not received.frame.right.grip and received.frame.right.trigger<.65)
 
     def _gripper_authority_is_current(self, generation: int) -> bool:
         return (
@@ -2206,10 +2359,32 @@ class RobotControl:
         if self.machine.mode in {TeleopMode.READY, TeleopMode.DISARMED}:
             self.machine.disarm()
 
+    async def _revoke_idle_sweep_preparation(self) -> bool:
+        idle_proof = getattr(self.backend, 'sweep_prepare_idle_without_motion', None)
+        if not callable(idle_proof) or not idle_proof():
+            return False
+        self._preparation_episode = None
+        self._lock_after_home_failure()
+        self._last_frame_id = None
+        self._advance_control_generation()
+        if not await self._record_critical('sweep_prepare_ended_before_movej', {'actuator_writes': 0}):
+            self._latch_recording_fault()
+        return True
+
+    def _fixed_grasp_workspace_reset(self) -> bool:
+        return (self._fault == "grasp_workspace"
+                and getattr(self.backend, "position_fixed_grasp_vr", False) is True
+                and callable(getattr(self.backend, "fixed_grasp_stop_confirmed", None)))
+
+    def can_reconnect_for_fixed_grasp_reset(self) -> bool:
+        return (self._fixed_grasp_workspace_reset() and not self._stop_unverified
+                and not self._pending_stop_completion and not self._loop_failed
+                and not self._shutdown_started and self.backend.fixed_grasp_stop_confirmed())
+
     def _fault_reset_rejection(self) -> FaultResetResult | None:
         if self._fault is None:
             return FaultResetResult(False, "no_fault", "当前没有可复位故障。")
-        if self._fault not in RECOVERABLE_FAULTS:
+        if self._fault not in RECOVERABLE_FAULTS and not self._fixed_grasp_workspace_reset():
             return FaultResetResult(
                 False,
                 "unrecoverable_fault",
@@ -2227,6 +2402,9 @@ class RobotControl:
                 "stop_incomplete",
                 "停止尚未完成，请稍后重试。",
             )
+        if self._fixed_grasp_workspace_reset() and (
+                self._stop_unverified or not self.backend.fixed_grasp_stop_confirmed()):
+            return FaultResetResult(False, "stop_incomplete", "停止尚未确认，故障保持锁定。")
         return None
 
     def _fault_reset_snapshot_rejection(

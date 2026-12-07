@@ -59,6 +59,7 @@ def test_preview_has_fixed_scope_and_no_execution(context,monkeypatch,capsys):
         '--ready-pose',str(p['ready_pose']),'--output',str(p['output'])])==0
     v=json.loads(capsys.readouterr().out)
     assert v['allowed_writes']==['movej','stop_move'] and v['max_movej_entries']==1
+    assert v['speed_audit_required'] is False
     assert v['target_q_rad']==list(p['settings'].teleop_ready_q)
     assert v['max_fk_calls']==v['max_ik_calls']==0
     assert v['options']['position_tolerance_rad']==pytest.approx(__import__('math').radians(.1))

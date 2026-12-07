@@ -152,6 +152,8 @@ class FinitePositionInputMessage(StrictMessage):
     pitch: float=0.
     spin: float=0.
     hand_pose: Pose|None=None
+    grasp_pose: Literal['side','top']|None=None
+    relative_sweep: Vec3|None=None
 
     @field_validator('pitch','spin',mode='before')
     @classmethod
@@ -166,15 +168,31 @@ class FinitePositionInputMessage(StrictMessage):
         from app.control.finite_position_types import vector
         return vector(value,3)
 
+    @field_validator('relative_sweep',mode='before')
+    @classmethod
+    def strict_sweep(cls,value):
+        return None if value is None else cls.strict_vector(value)
+
     @model_validator(mode='after')
     def release_is_zero(self):
+        from app.control.finite_position_types import SWEEP_INPUT_LIMITS
         if self.kind=='release' and (any(self.vector) or self.pitch or self.spin):raise ValueError('position_release_vector')
         if self.hand_pose is not None and (self.kind!='held' or any(self.vector) or self.pitch or self.spin):
             raise ValueError('position_pose_mixed_input')
+        if self.grasp_pose is not None and (self.kind!='held' or self.hand_pose is not None or any(self.vector) or self.pitch or self.spin):
+            raise ValueError('position_grasp_mixed_input')
+        if self.relative_sweep is not None and (self.kind!='held' or self.hand_pose is not None or self.grasp_pose is not None
+                or any(self.vector) or self.pitch or (self.spin and (self.spin!=1 or any(self.relative_sweep)))
+                or any(not math.isfinite(x) or abs(x)>limit for x,limit in zip(self.relative_sweep,SWEEP_INPUT_LIMITS))):
+            raise ValueError('position_sweep_invalid')
         return self
 
 
 class FinitePositionStatus(StrictMessage):
+    arm_sweep: bool = Field(default=False,strict=True)
+    continuous_sweep: bool = Field(default=False,strict=True)
+    grip_xyz: bool = Field(default=False,strict=True)
+    grasp_pose: Literal['side','top']|None=None
     pose_follow_enabled: bool = Field(default=False,strict=True)
     parallel_virtual_claw: bool = Field(default=False,strict=True)
     vr_enabled: bool = Field(default=False,strict=True)
@@ -198,6 +216,7 @@ class RobotStateMessage(StrictMessage):
     v: Literal[1] = 1
     type: Literal["robot_state"] = "robot_state"
     server_mono_ns: int = Field(ge=0)
+    robot_sample_mono_ns: int | None = Field(default=None, ge=0)
     ack_seq: int | None = Field(default=None, ge=0)
     mode: TeleopMode
     robot_state: BackendState

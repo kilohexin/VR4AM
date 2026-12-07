@@ -3,11 +3,258 @@ import {Quaternion,Vector3} from 'three';
 import {FinitePositionInput} from '../src/ui/finitePositionInput';
 import {FiniteXRInput,finiteXRTransportFrame,relativeToolPitch} from '../src/xr/finiteInput';
 import type {RobotStateMessage,VRFrame} from '../src/protocol/messages';
+import {graspSceneYaw} from '../src/xr/graspSceneYaw';
 
 const state:RobotStateMessage={v:1,type:'robot_state',server_mono_ns:1,mode:'ARMED',robot_state:'IDLE',
  actual_tcp:{p:[.3,0,.4],q:[0,0,0,1]},actual_q:[0,0,0,0,0,0],gripper:.5,backend:'LEBAI_FAKE',manual_input_ready:true,
  translation_scale:1,finite_position:{policy:'finite_position_offline',phase:'ready',generation:1,entered_steps:0,
  motion_id:null,reason:null,hardware_verified:false,vr_enabled:true}};
+
+it('aligns ready tool forward to the initial view and applies the same frame during held XYZ',()=>{
+ const r=rig();
+ const s:RobotStateMessage={...state,backend:'LEBAI_DOCKER',finite_position:{...state.finite_position!,
+  policy:'finite_position_docker',grip_xyz:true,grasp_pose:'side',pose_follow_enabled:true,parallel_virtual_claw:true}};
+ const headQ:[number,number,number,number]=[0,0,0,1];
+ const yaw=graspSceneYaw(headQ)!;
+ expect(new Vector3(-1,0,0).applyAxisAngle(new Vector3(0,1,0),yaw).z).toBeCloseTo(-1);
+ const apply=(t:number,grip:boolean,p:[number,number,number],frameYaw:number|null=yaw)=>{
+  r.setNow(t);r.xr.update(s,t);
+  r.xr.apply({v:1,type:'vr_frame',session_id:'quest',seq:t,client_mono_ms:t,tracking_valid:true,
+   visibility:'visible',right:{p,q:[0,0,0,1],grip,trigger:0}},null,frameYaw);
+ };
+ apply(0,true,[0,0,0]);expect(r.inputs).toHaveLength(0);
+ apply(20,false,[0,0,0]);apply(40,true,[0,0,0]);
+ apply(60,true,[0,.06,0]);expect(r.inputs.at(-1).hand_pose.p).toEqual([0,.06,0]);
+ apply(80,true,[0,-.06,0]);expect(r.inputs.at(-1).hand_pose.p).toEqual([0,-.06,0]);
+ apply(100,true,[0,0,-.02]);expect(r.inputs.at(-1).hand_pose.p[0]).toBeCloseTo(-.02);
+ apply(120,false,[0,0,-.02]);expect(r.inputs.at(-1).kind).toBe('release');
+ const count=r.inputs.length;apply(140,false,[.2,0,0]);expect(r.inputs).toHaveLength(count);
+ apply(160,true,[.2,0,0],null);expect(r.inputs).toHaveLength(count);
+});
+it.each(['LEBAI_DOCKER','LEBAI'] as const)('zeros each %s grip and sends relative sweep, extension and lift together',(backend)=>{
+ const r=rig();
+ const docker=backend==='LEBAI_DOCKER';
+ const s:RobotStateMessage={...state,backend,finite_position:{...state.finite_position!,
+  policy:docker?'finite_position_docker':'finite_position_web',arm_sweep:true,
+  grasp_pose:docker?'side':null,parallel_virtual_claw:docker}};
+ const apply=(t:number,grip:boolean,p:[number,number,number],headX=0)=>{
+  r.setNow(t);r.xr.update(s,t);
+  r.xr.apply({v:1,type:'vr_frame',session_id:'quest',seq:t,client_mono_ms:t,tracking_valid:true,
+   visibility:'visible',right:{p,q:[0,0,0,1],grip,trigger:0}},
+   {p:[headX,1.6,0],q:[0,0,0,1]});
+ };
+ apply(0,true,[-.45,1.2,0]);expect(r.inputs).toHaveLength(0);
+ apply(20,false,[-.45,1.2,0]);
+ apply(40,true,[-.45,1.2,0]);expect(r.inputs.at(-1).relative_sweep).toEqual([0,0,0]);
+ apply(60,true,[0,1.27,-.51],.15);expect(r.inputs.at(-1).relative_sweep[0]).toBeCloseTo(-Math.PI/2);
+ expect(r.inputs.at(-1).relative_sweep[1]).toBeCloseTo(.06);
+ expect(r.inputs.at(-1).relative_sweep[2]).toBeCloseTo(.07);
+ apply(80,true,[.45,1.2,0]);expect(r.inputs.at(-1).relative_sweep[0]).toBeCloseTo(-Math.PI);
+ apply(100,false,[.45,1.2,0]);expect(r.inputs.at(-1).kind).toBe('release');
+ const n=r.inputs.length;apply(120,false,[0,1.2,-.45]);expect(r.inputs).toHaveLength(n);
+ apply(140,true,[0,1.2,-.45]);expect(r.inputs.at(-1).relative_sweep).toEqual([0,0,0]);
+});
+
+it('regrips only after physically releasing a real swipe at a finite hold',()=>{
+ const r=rig();
+ const s:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
+  policy:'finite_position_web',arm_sweep:true}};
+ const apply=(t:number,grip:boolean,phase:'ready'|'hold')=>{
+  r.setNow(t);r.xr.update({...s,finite_position:{...s.finite_position!,phase}},t);
+  r.xr.apply({v:1,type:'vr_frame',session_id:'quest',seq:t,client_mono_ms:t,tracking_valid:true,
+   visibility:'visible',right:{p:[0,1.2,-.45],q:[0,0,0,1],grip,trigger:0}},
+   {p:[0,1.6,0],q:[0,0,0,1]});
+ };
+ apply(0,false,'ready');apply(20,true,'ready');apply(40,true,'hold');
+ expect(r.inputs.at(-1).kind).toBe('release');
+ const count=r.inputs.length;
+ apply(60,true,'hold');expect(r.inputs).toHaveLength(count);
+ apply(80,false,'hold');apply(100,true,'hold');
+ expect(r.inputs.at(-1)).toMatchObject({kind:'held',relative_sweep:[0,0,0]});
+});
+
+it('routes real AR tool controls on the existing buttons and waits for an idle arm',()=>{
+ const r=rig();
+ const candidate:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
+  policy:'finite_position_web',arm_sweep:true,continuous_sweep:true,grasp_pose:'side',spin_enabled:true}};
+ const apply=(t:number,grip=false,trigger=0,claw:-1|0|1=0,phase:'ready'|'draining'='ready')=>{
+  r.setNow(t);r.xr.update({...candidate,finite_position:{...candidate.finite_position!,phase}},t);
+  const f:VRFrame={v:1,type:'vr_frame',session_id:'quest-test',seq:t,client_mono_ms:t,tracking_valid:true,
+   visibility:'visible',right:{p:[0,1.2,-.45],q:[0,0,0,1],grip,trigger}};
+  r.xr.holdClaw(claw,t);
+  r.xr.apply(f,{p:[0,1.6,0],q:[0,0,0,1]});
+  expect(finiteXRTransportFrame(f,true).right).toMatchObject({grip:false,trigger});
+ };
+ apply(0);
+ r.xr.graspButton(false);r.xr.graspButton(true);
+ expect(r.inputs.at(-1)).toMatchObject({grasp_pose:'top'});
+ apply(20,true);expect(r.inputs.at(-1)).toMatchObject({relative_sweep:[0,0,0]});
+ apply(40,true,0,1);expect(r.claws).toHaveLength(0);
+ apply(60,false,0,1,'draining');expect(r.inputs.at(-1).kind).toBe('release');
+ apply(80,false,0,1,'draining');expect(r.claws).toHaveLength(0);
+ apply(100);
+ apply(120,false,0,1);apply(140,false,0,1);apply(160,false,0,1);
+ expect(r.claws).toHaveLength(0);
+ expect(r.xr.clawPreview).toMatchObject({actual:.5,pending:false});
+ expect(r.xr.clawPreview.target).toBeGreaterThan(.5);
+ apply(180);
+ expect(r.claws).toHaveLength(1);
+ expect(r.claws[0].value).toBeGreaterThan(.5);
+ const count=r.inputs.length;
+ apply(200,true,0,1);expect(r.inputs).toHaveLength(count);
+ r.xr.onGripperResult({v:1,type:'gripper_result',request_id:r.claws[0].request_id,accepted:true,message:'returned'});
+ apply(300);apply(320,false,.8);apply(380,false,.8);apply(440,false,.8);apply(480,false,.8);
+ expect(r.inputs.at(-1)).toMatchObject({relative_sweep:[0,0,0],spin:1});
+ expect(r.claws).toHaveLength(1);
+ apply(500);expect(r.inputs.at(-1).kind).toBe('release');
+ apply(520,true);expect(r.inputs.at(-1)).toMatchObject({relative_sweep:[0,0,0]});
+ expect(r.inputs.at(-1).spin).toBeUndefined();
+});
+
+const realClawState:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
+ policy:'finite_position_web',arm_sweep:true,continuous_sweep:true,grasp_pose:'side',spin_enabled:true}};
+
+function realClawRig(){
+ const r=rig();
+ const apply=(t:number,direction:-1|0|1,options:{left?:boolean;tracking?:boolean;gripper?:number;fresh?:boolean}={})=>{
+  r.setNow(t);r.xr.update({...realClawState,gripper:options.gripper??.5},options.fresh===false?t-110:t);
+  r.xr.holdClaw(direction,t,options.left!==false);
+  r.xr.apply({v:1,type:'vr_frame',session_id:'quest-test',seq:t,client_mono_ms:t,
+   tracking_valid:options.tracking!==false,visibility:'visible',
+   right:{p:[0,1.2,-.45],q:[0,0,0,1],grip:false,trigger:0}});
+ };
+ const acknowledge=()=>r.xr.onGripperResult({v:1,type:'gripper_result',request_id:r.claws.at(-1).request_id,
+  accepted:true,message:'returned'});
+ return {...r,apply,acknowledge};
+}
+
+it('previews proportional closed percentages and commits only once on a tracked release',()=>{
+ const r=realClawRig();
+ r.apply(0,0);
+ for(let t=20;t<=1020;t+=20)r.apply(t,1);
+ expect(r.xr.clawPreview).toMatchObject({actual:.5,target:expect.closeTo(.95),pending:false});
+ expect(r.claws).toHaveLength(0);
+ r.apply(1040,0);r.apply(1060,0);
+ expect(r.claws.map(x=>x.value)).toEqual([.96]);
+ expect(r.xr.clawPreview).toMatchObject({actual:.5,target:.96,pending:true});
+ r.acknowledge();r.apply(1080,0,{gripper:.8});
+ expect(r.xr.clawPreview).toMatchObject({actual:.8,target:.96,pending:false});
+ for(let t=1100;t<=1500;t+=20)r.apply(t,-1,{gripper:.8});
+ expect(r.xr.clawPreview.target).toBeCloseTo(.629);
+ r.apply(1520,0,{gripper:.8});
+ expect(r.claws.map(x=>x.value)).toEqual([.96,.62]);
+ expect(r.inputs).toEqual([]);
+});
+
+it.each(['left','right','disconnect','stale','opposing','gap'] as const)(
+ 'cancels a real AR claw preview after %s without treating recovery as release',(kind)=>{
+ const r=realClawRig();
+ r.apply(0,0);r.apply(20,1);r.apply(60,1);
+ expect(r.xr.clawPreview.target).not.toBeNull();
+ if(kind==='left')r.apply(80,0,{left:false});
+ if(kind==='right')r.apply(80,0,{tracking:false});
+ if(kind==='disconnect'){r.xr.reset('xr_disconnected');r.xr.update(null,80);}
+ if(kind==='stale')r.apply(80,0,{fresh:false});
+ if(kind==='opposing')r.apply(80,-1);
+ if(kind==='gap')r.apply(180,0);
+ r.apply(200,1);r.apply(220,1);r.apply(240,0);
+ expect(r.claws).toHaveLength(0);
+ expect(r.xr.clawPreview.target).toBeNull();
+ r.apply(260,1);r.apply(300,1);r.apply(320,0);
+ expect(r.claws).toHaveLength(1);
+});
+
+it('preserves one tracked release between two transport frames without queueing the next press',()=>{
+ const r=realClawRig();
+ r.apply(0,0);r.apply(20,1);r.apply(60,1);
+ r.xr.holdClaw(0,70,true);
+ r.apply(80,1);
+ expect(r.claws.map(x=>x.value)).toEqual([.52]);
+ r.acknowledge();r.apply(100,1);r.apply(120,0);
+ expect(r.claws).toHaveLength(1);
+});
+
+it('rejects a second AR claw preview while its one target is pending',()=>{
+ const r=realClawRig();
+ r.apply(0,0);r.apply(20,1);r.apply(60,1);r.apply(80,0);
+ r.apply(100,-1);r.apply(140,-1);
+ r.acknowledge();r.apply(160,-1);r.apply(180,0);
+ expect(r.claws).toHaveLength(1);
+});
+
+it('keeps a short continuous-sweep gap local and sends release from the new generation only when Grip is up',()=>{
+ const r=rig();
+ let s:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
+  policy:'finite_position_web',arm_sweep:true,continuous_sweep:true}};
+ const apply=(t:number,grip:boolean)=>{
+  r.setNow(t);r.xr.update(s,t);
+  r.xr.apply({v:1,type:'vr_frame',session_id:'quest-test',seq:t,client_mono_ms:t,tracking_valid:true,
+   visibility:'visible',right:{p:[0,1.2,-.45],q:[0,0,0,1],grip,trigger:0}},
+   {p:[0,1.6,0],q:[0,0,0,1]});
+ };
+ apply(0,false);apply(20,true);apply(40,true);
+ const heldCount=r.inputs.length;
+ apply(181,true);apply(200,true);
+ expect(r.stops).toHaveLength(0);
+ expect(r.inputs).toHaveLength(heldCount);
+ r.input.reset('xr-finite-recovered',2);
+ s={...s,finite_position:{...s.finite_position!,phase:'hold',generation:2,reason:'position_input_expired'}};
+ apply(220,true);expect(r.inputs).toHaveLength(heldCount);
+ apply(240,false);expect(r.inputs.at(-1)).toMatchObject({kind:'release',generation:2});
+ s={...s,finite_position:{...s.finite_position!,phase:'ready',reason:null}};
+ apply(260,true);expect(r.inputs.at(-1)).toMatchObject({kind:'held',generation:2,relative_sweep:[0,0,0]});
+});
+
+it('keeps an existing real sweep alive through a display gap without starting a new one',()=>{
+ const r=rig();
+ const s:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
+  policy:'finite_position_web',arm_sweep:true}};
+ const apply=(t:number,grip:boolean)=>{
+  r.setNow(t);
+  r.xr.apply({v:1,type:'vr_frame',session_id:'quest-test',seq:t,client_mono_ms:t,tracking_valid:true,
+   visibility:'visible',right:{p:[0,1.2+t/1000,-.45],q:[0,0,0,1],grip,trigger:0}},
+   {p:[0,1.6,0],q:[0,0,0,1]});
+ };
+ r.xr.update(s,0);
+ apply(0,false);apply(40,true);apply(80,true);apply(120,true);
+ expect(r.inputs.at(-1)).toMatchObject({kind:'held'});
+ expect(r.inputs.at(-1).relative_sweep[2]).toBeCloseTo(.08);
+ apply(140,false);
+ expect(r.inputs.at(-1).kind).toBe('release');
+ const count=r.inputs.length;
+ apply(160,true);
+ r.xr.update(s,170);
+ apply(180,true);
+ expect(r.inputs).toHaveLength(count);
+ apply(190,false);apply(200,true);
+ expect(r.inputs.at(-1)).toMatchObject({kind:'held',relative_sweep:[0,0,0]});
+});
+
+it('holds the right trigger for tool roll without changing the Grip release behavior',()=>{
+ const r=rig();
+ const s:RobotStateMessage={...state,backend:'LEBAI_DOCKER',finite_position:{...state.finite_position!,
+  policy:'finite_position_docker',arm_sweep:true,grasp_pose:'side',parallel_virtual_claw:true}};
+ const apply=(t:number,grip:boolean,trigger:number,p:[number,number,number]=[0,1.2,-.45])=>{
+  r.setNow(t);r.xr.update(s,t);
+  r.xr.apply({v:1,type:'vr_frame',session_id:'quest',seq:t,client_mono_ms:t,tracking_valid:true,
+   visibility:'visible',right:{p,q:[0,0,0,1],grip,trigger}},
+   {p:[0,1.6,0],q:[0,0,0,1]});
+ };
+ apply(0,false,0);apply(20,false,.8);apply(80,false,.8);apply(140,false,.8);
+ expect(r.inputs).toHaveLength(0);
+ apply(180,false,.8);
+ expect(r.inputs.at(-1)).toMatchObject({kind:'held',relative_sweep:[0,0,0],spin:1});
+ apply(200,true,.8,[.3,1.2,-.45]);
+ expect(r.inputs.at(-1).kind).toBe('release');
+ const count=r.inputs.length;
+ apply(220,true,0,[.3,1.23,-.45]);
+ expect(r.inputs).toHaveLength(count);
+ apply(240,false,0);
+ apply(260,true,0,[.3,1.23,-.45]);
+ expect(r.inputs.at(-1).relative_sweep).toEqual([0,0,0]);
+ expect(r.inputs.at(-1).spin).toBeUndefined();
+ expect(r.claws).toHaveLength(0);
+});
 it('full-pose capability sends stationary and rotated hand poses, with normal release and parallel claw',()=>{
  const r=rig();const s:RobotStateMessage={...state,backend:'LEBAI_DOCKER',finite_position:{...state.finite_position!,
   policy:'finite_position_docker',pose_follow_enabled:true,parallel_virtual_claw:true}};

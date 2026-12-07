@@ -122,7 +122,7 @@ function setup(options: {
   const armRequests: string[] = [];
   const stopRequests: string[] = [];
   const controllerSupport: Array<boolean | null> = [];
-  const clawHolds:Array<[number,number]>=[];
+  const clawHolds:Array<[number,number,boolean?]>=[];
   let sessionIndex = 0;
   const controller = new XRSessionController({
     xr: options.missingXR ? undefined : xr,
@@ -139,7 +139,7 @@ function setup(options: {
       armRequests.push('arm');
       options.events?.push('arm');
     },
-    onClawHold:(direction,time)=>clawHolds.push([direction,time]),
+    onClawHold:(direction,time,tracked)=>clawHolds.push([direction,time,tracked]),
     onStopOrResetRequest: () => {
       stopRequests.push('stop');
       options.events?.push('stop');
@@ -321,6 +321,72 @@ describe('XRSessionController lifecycle', () => {
     expect(session.requestReferenceSpace).toHaveBeenCalledWith('local-floor');
     expect(host.startXR).toHaveBeenCalledOnce();
     expect(controller.isActive).toBe(true);
+  });
+
+  it('requests transparent immersive AR directly from the click and starts the AR renderer', async () => {
+    const {controller, session, xr, host, statuses} = setup();
+    Object.defineProperty(session, 'environmentBlendMode', {value: 'alpha-blend'});
+    const entering = controller.enterAR();
+    expect(xr.requestSession).toHaveBeenCalledWith('immersive-ar', {requiredFeatures: ['local-floor']});
+    await entering;
+    expect(host.startXR).toHaveBeenCalledWith(session, expect.any(Function), 'immersive-ar');
+    expect(statuses.at(-1)).toEqual({state: 'active', mode: 'immersive-ar'});
+    await controller.exitVR();
+    expect(host.stopXR).toHaveBeenCalledOnce();
+  });
+
+  it('closes an opaque AR session before starting controller input', async () => {
+    const {controller, session, host, statuses} = setup();
+    Object.defineProperty(session, 'environmentBlendMode', {value: 'opaque'});
+    await controller.enterAR();
+    expect(session.end).toHaveBeenCalledOnce();
+    expect(host.startXR).not.toHaveBeenCalled();
+    expect(statuses.at(-1)).toMatchObject({state: 'error', message: expect.stringContaining('透视')});
+  });
+
+  it('distinguishes a tracked AR claw release from missing input and conflicting buttons', async () => {
+    const {controller, session, host, clawHolds} = setup();
+    Object.defineProperty(session, 'environmentBlendMode', {value: 'alpha-blend'});
+    await controller.enterAR();
+    const emit=(time:number,x:boolean,y:boolean,leftTracked=true,rightTracked=true)=>{
+      const left=questSource({a:x,b:y}) as unknown as {handedness:string;gripSpace:object};
+      left.handedness='left';left.gripSpace={handedness:'left'};
+      session.inputSources=[questSource({}),left as unknown as XRInputSource];
+      const frame={...poseFrame(rightTracked,leftTracked),getViewerPose:()=>({transform:{
+        position:{x:0,y:1.6,z:0},orientation:{x:0,y:0,z:0,w:1},
+      }})} as unknown as XRFrame;
+      host.loop?.(time,frame);
+      return clawHolds.at(-1);
+    };
+    expect(emit(100,false,false)).toEqual([0,100,true]);
+    expect(emit(120,false,true)).toEqual([1,120,true]);
+    expect(emit(140,false,false)).toEqual([0,140,true]);
+    expect(emit(160,true,false)).toEqual([-1,160,true]);
+    expect(emit(180,false,false,false)).toEqual([0,180,false]);
+    expect(emit(200,true,false)).toEqual([0,200,false]);
+    expect(emit(220,false,false)).toEqual([0,220,true]);
+    expect(emit(240,true,true)).toEqual([0,240,false]);
+    expect(emit(260,false,false,true,false)).toEqual([0,260,false]);
+    await controller.exitVR();
+    expect(clawHolds.at(-1)?.[2]).toBe(false);
+  });
+
+  it('revokes AR input when viewer pose disappears while the controller remains tracked', async () => {
+    const {controller, session, host, frames, controls} = setup();
+    Object.defineProperty(session, 'environmentBlendMode', {value: 'alpha-blend'});
+    await controller.enterAR();
+    const tracked = {...poseFrame(), getViewerPose: () => ({transform: {
+      position: {x:0,y:1.6,z:0}, orientation:{x:0,y:0,z:0,w:1},
+    }})} as unknown as XRFrame;
+    host.loop?.(100, tracked);
+    expect(frames.at(-1)?.tracking_valid).toBe(true);
+    const disarms = controls.length;
+    host.loop?.(120, poseFrame()); // The controller still has a grip pose.
+    expect(controls).toHaveLength(disarms+1);
+    expect(frames.at(-1)?.tracking_valid).toBe(false);
+    expect(frames.at(-1)?.right.trigger).toBe(0);
+    host.loop?.(140, poseFrame());
+    expect(controls).toHaveLength(disarms+1);
   });
 
   it('caps transport at 60 Hz and keeps sequence and session identity monotonic', async () => {

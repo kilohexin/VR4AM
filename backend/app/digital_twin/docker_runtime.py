@@ -18,8 +18,12 @@ class DockerClock:
     def now_ns(self):return time.perf_counter_ns()
 
 
-def docker_settings():
+def docker_settings(*,fixed_grasp_vr=False):
     s=load_digital_twin_settings();ready=(0.,-math.pi/4,math.pi/2,-math.pi/4,math.pi/2,0.)
+    if fixed_grasp_vr:
+        # Simulator IK verified both approach presets here. The original horizontal
+        # ready point cannot rotate to a downwards tool without changing position.
+        ready=(0., -1.19723119, 1.89246714, -.69523962+math.radians(.25), math.pi/2, -math.pi/2)
     control=replace(s.lebai.control,max_joint_speed_radps=.6,max_joint_acceleration_radps2=.2,
         max_tcp_speed_mps=.15,max_tcp_acceleration_mps2=.15,
         max_tcp_rotation_radps=1.,max_tcp_angular_acceleration_radps2=1.,translation_scale=1.)
@@ -95,7 +99,31 @@ async def ensure_docker_speed(client,*,check=lambda:None):
     return factor
 
 
-def create_docker_app(web_directory,*,blended_translation=False,blended_rotation=False,pvat_vr=False,pose_follow_vr=False,docker_test_container=None):
+def create_docker_app(web_directory,*,blended_translation=False,blended_rotation=False,pvat_vr=False,pose_follow_vr=False,fixed_grasp_vr=False,arm_sweep_vr=False,grip_xyz_vr=False,docker_test_container=None,arm_sweep_acceleration_radps2=.20,arm_sweep_acceleration_cap=.30,arm_sweep_aligned_feedback=False,arm_sweep_joint_speed_radps=.60,arm_sweep_sideways_lead_mm=14):
+    from app.control.docker_grasp_session import (
+        SWEEP_JOINT_SPEEDS, SWEEP_MAX_ACCELERATION, SWEEP_WEB_ACCELERATIONS,
+    )
+
+    if arm_sweep_acceleration_cap not in (.30,.60,5.,SWEEP_MAX_ACCELERATION):
+        raise ValueError('invalid_arm_sweep_acceleration_cap')
+    if (arm_sweep_acceleration_radps2 not in SWEEP_WEB_ACCELERATIONS
+            or arm_sweep_acceleration_radps2 > arm_sweep_acceleration_cap):
+        raise ValueError('invalid_arm_sweep_acceleration')
+    if (type(arm_sweep_joint_speed_radps) not in (int,float)
+            or arm_sweep_joint_speed_radps not in SWEEP_JOINT_SPEEDS):
+        raise ValueError('invalid_arm_sweep_joint_speed')
+    if arm_sweep_acceleration_radps2!=.20 and (not arm_sweep_vr or not docker_test_container):
+        raise ValueError('arm_sweep_acceleration_requires_isolated_profile')
+    if type(arm_sweep_sideways_lead_mm) is not int or arm_sweep_sideways_lead_mm not in (14,18):
+        raise ValueError('invalid_arm_sweep_sideways_lead')
+    if ((arm_sweep_aligned_feedback or arm_sweep_acceleration_cap>.30 or arm_sweep_joint_speed_radps!=.60
+            or arm_sweep_sideways_lead_mm!=14)
+            and (not arm_sweep_vr or not docker_test_container)):
+        raise ValueError('arm_sweep_tuning_requires_isolated_profile')
+    if (arm_sweep_vr or grip_xyz_vr) and (not fixed_grasp_vr or arm_sweep_vr and grip_xyz_vr):
+        raise ValueError('invalid_fixed_grasp_profile')
+    if fixed_grasp_vr and any((blended_translation,blended_rotation,pvat_vr,pose_follow_vr)):
+        raise ValueError('fixed_grasp_incompatible_motion_profile')
     if pose_follow_vr and POSE_PROFILE.quarantined:
         raise ValueError('pose_follow_quarantined_cartesian_path')
     if pose_follow_vr:pvat_vr=True
@@ -104,11 +132,12 @@ def create_docker_app(web_directory,*,blended_translation=False,blended_rotation
     import os
     import uuid
     from pathlib import Path
+    from fastapi import HTTPException
     from fastapi.staticfiles import StaticFiles
     from app.main import create_app
     directory=Path(web_directory).resolve()
     if not (directory/'index.html').is_file():raise ValueError('docker_simulator_web_build_missing')
-    app=create_app(settings=docker_settings(),backend_label='LEBAI_DOCKER',docker_simulation=True,
+    app=create_app(settings=docker_settings(fixed_grasp_vr=fixed_grasp_vr),backend_label='LEBAI_DOCKER',docker_simulation=True,
         docker_test_container=docker_test_container)
     from contextlib import asynccontextmanager
     original_lifespan=app.router.lifespan_context
@@ -119,6 +148,17 @@ def create_docker_app(web_directory,*,blended_translation=False,blended_rotation
             application.state.backend.position_blended_rotation=blended_rotation is True
             application.state.backend.position_pvat_vr=pvat_vr is True
             application.state.backend.position_pose_follow_vr=pose_follow_vr is True
+            application.state.backend.position_fixed_grasp_vr=fixed_grasp_vr is True
+            application.state.backend.position_arm_sweep_vr=arm_sweep_vr is True
+            application.state.backend.position_arm_sweep_acceleration=arm_sweep_acceleration_radps2
+            application.state.backend.position_arm_sweep_joint_speed=arm_sweep_joint_speed_radps
+            application.state.backend.position_arm_sweep_sideways_lead_mm=arm_sweep_sideways_lead_mm
+            application.state.backend.position_arm_sweep_aligned_feedback=arm_sweep_aligned_feedback
+            application.state.backend.position_arm_sweep_scale=1.
+            application.state.backend.position_grip_xyz_vr=grip_xyz_vr is True
+            if fixed_grasp_vr:
+                application.state.backend.position_pitch_enabled=False
+                application.state.backend.position_spin_enabled=False
             yield state
     app.router.lifespan_context=lifespan
     @app.middleware('http')
@@ -132,6 +172,18 @@ def create_docker_app(web_directory,*,blended_translation=False,blended_rotation
         response.headers['Content-Security-Policy']="connect-src 'self'"+sources
         return response
     run_id=str(uuid.uuid4())
+
+    accelerations=tuple(value for value in SWEEP_WEB_ACCELERATIONS if value <= arm_sweep_acceleration_cap)
+
+    def sweep_limits(backend):
+        admission=backend._docker_admission
+        if not arm_sweep_vr or not docker_test_container or not admission or admission['port']!=13030:
+            raise HTTPException(404,'sweep_settings_unavailable')
+        return accelerations, SWEEP_JOINT_SPEEDS
+
+    from app.api.sweep_settings import install_sweep_settings
+    install_sweep_settings(app, '/simulation/sweep-settings', sweep_limits)
+
     @app.get('/simulation/status')
     async def status():
         backend=app.state.backend;client=backend._client
@@ -139,7 +191,11 @@ def create_docker_app(web_directory,*,blended_translation=False,blended_rotation
             sdk_target='127.0.0.1:'+str(13030 if docker_test_container is not None else 3030),
             isolated_test=docker_test_container is not None,
             simulator=True,hardware_verified=False,run_id=run_id,pid=os.getpid(),pvat_vr=pvat_vr,
-            pose_follow_vr=pose_follow_vr,
+            pose_follow_vr=pose_follow_vr,fixed_grasp_vr=fixed_grasp_vr,arm_sweep_vr=arm_sweep_vr,grip_xyz_vr=grip_xyz_vr,
+            arm_sweep_acceleration_radps2=backend.position_arm_sweep_acceleration if arm_sweep_vr else None,
+            arm_sweep_joint_speed_radps=backend.position_arm_sweep_joint_speed if arm_sweep_vr else None,
+            arm_sweep_sideways_lead_mm=arm_sweep_sideways_lead_mm if arm_sweep_vr else None,
+            arm_sweep_aligned_feedback=arm_sweep_aligned_feedback,
             pose_follow_window_s=POSE_PROFILE.duration_ms/1000 if pose_follow_vr else None,
             pose_follow_grip_span_mm=POSE_PROFILE.target_tcp_span_m*1000 if pose_follow_vr else None,
             pose_mailbox_ttl_ms=POSE_PROFILE.mailbox_ttl_ms if pose_follow_vr else None,

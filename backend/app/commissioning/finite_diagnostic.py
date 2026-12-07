@@ -18,6 +18,7 @@ import math
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from app.recording.clock_anchor import sample_performance_ns
 from app.robots.base import BackendCommandError, StopReason
 from app.robots.lebai_adapter import RealLebaiAdapter, _MotionSnapshotFault
 from app.robots.lebai_codec import pose_from_lebai
@@ -245,14 +246,28 @@ class FiniteWindowDiagnosticAdapter(RealLebaiAdapter):
         return await self._parallel_snapshot_fields(client, latencies, deadline_ns,
             check=lambda: self._guard_request(client), include_raw_kinematics=kwargs['include_raw_kinematics'])
 
-    async def _parallel_snapshot_fields(self, client, latencies, deadline_ns, *, check, include_raw_kinematics):
+    async def _parallel_snapshot_fields(self, client, latencies, deadline_ns, *, check, include_raw_kinematics,
+                                        time_kinematics=False):
         check()
         async def query(name):
             check()
-            value = await self._timed(name, getattr(client, name), latencies, deadline_ns=deadline_ns)
-            if name == 'get_kin_data' and include_raw_kinematics and isinstance(value, Mapping):
-                return value, copy.deepcopy(dict(value))
-            return value, None
+            read = getattr(client, name)
+            window = None
+
+            async def timed_kinematics():
+                nonlocal window
+                began = sample_performance_ns()
+                result = await read()
+                ended = sample_performance_ns()
+                if began is not None and ended is not None and began <= ended:
+                    window = (began, ended)
+                return result
+
+            is_kinematics = name == 'get_kin_data'
+            operation = timed_kinematics if is_kinematics and time_kinematics else read
+            value = await self._timed(name, operation, latencies, deadline_ns=deadline_ns)
+            raw = copy.deepcopy(dict(value)) if is_kinematics and include_raw_kinematics and isinstance(value, Mapping) else None
+            return value, raw, window
         tasks = [asyncio.create_task(query(name), name='finite-snapshot-' + name) for name in
             ('get_robot_state', 'get_estop_reason', 'get_kin_data', 'get_tcp', 'get_claw', 'get_running_motion')]
         self._finite_snapshot_wrappers.update(tasks)
@@ -266,7 +281,8 @@ class FiniteWindowDiagnosticAdapter(RealLebaiAdapter):
                 if task.done() and (task.cancelled() or task.exception() is not None):task.result()
             results = [task.result() for task in tasks]
             check()
-            return dict(values=[item[0] for item in results], raw_kinematics=results[2][1])
+            return dict(values=[item[0] for item in results], raw_kinematics=results[2][1],
+                        kinematics_window=results[2][2])
         except BaseException:
             for task in tasks:
                 if not task.done() and not task.cancelling():task.cancel()

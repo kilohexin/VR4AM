@@ -102,6 +102,30 @@ async def test_coarse_profile_is_explicit_in_the_bound_preview(context):
     assert not coarse['output'].exists() and not c.write_calls
 
 
+async def test_continuous_startup_accepts_readonly_evidence_away_from_ready(context):
+    e,p,_,c,_=context
+    client=JacobianClient()
+    client.q=(p['settings'].teleop_ready_q[0]+.04,*p['settings'].teleop_ready_q[1:])
+    client.kin_data['actual_joint_pose']=list(client.q)
+    client.kin_data['actual_tcp_pose']=client.fk(client.q)
+
+    async def factory(ip):
+        return client
+
+    report=new_report(simulation=True)
+    await collect(replace(p['settings'],mode='readonly'),factory,lambda:None,report)
+    assert report['complete']
+    report['runtime']='LIVE_READONLY'
+    p['reference_survey'].write_text(json.dumps(report),encoding='utf-8')
+    args=(p['config'],p['reference_survey'],p['ready_pose'],p['output'])
+
+    plan=e.prepare(*args,continuous_sweep=True)
+    assert plan['return_start_q'] is None and plan['return_path'] is None
+    assert not plan['output'].exists() and not c.write_calls
+    with pytest.raises(ValueError,match='saved_ready_or_workspace_rejected'):
+        e.prepare(*args)
+
+
 async def test_changing_arrival_profile_cannot_reuse_a_strict_approval(context):
     e,p,kwargs,c,clock=context
     p['arrival_policy']='coarse_grasp';factory=AsyncMock(return_value=c)

@@ -27,7 +27,7 @@ from app.robots.lebai_adapter import ClientFactory, RealLebaiAdapter
 from app.robots.lebai_sdk_bridge import connect_real_client
 from app.robots.sim_adapter import SimRobotAdapter
 from app.schemas.messages import RuntimeBackend
-from app.timebase import MonotonicClock
+from app.timebase import MonotonicClock, PerformanceClock
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
@@ -35,7 +35,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 def build_recorder(
     settings: Settings,
     runtime_backend: RuntimeBackend | None = None,
-    *, target_strategy: str | None = None,
+    *, target_strategy: str | None = None, server_clock: str | None = None,
 ) -> RecorderSink:
     if settings.backend == "simulator":
         return NoopRecorder()
@@ -62,6 +62,8 @@ def build_recorder(
     if target_strategy is not None:
         metadata['target_strategy']=target_strategy
         metadata['finite_position_arrival_policy']='coarse_grasp'
+    if server_clock is not None:
+        metadata['server_clock']=server_clock
     if runtime == "LEBAI_FAKE":
         metadata.update(
             {
@@ -94,9 +96,18 @@ def build_backend(
     real_position_model=None,
     real_position_vr: bool = False,
     real_position_pitch: bool = False,
+    real_position_arm_sweep: bool = False,
+    real_position_continuous_sweep: bool = False,
+    real_position_grasp_controls: bool = False,
     docker_simulation: bool = False,
     docker_test_container: str | None = None,
 ) -> RobotBackend:
+    if type(real_position_arm_sweep) is not bool or (real_position_arm_sweep and not real_finite_position):
+        raise ValueError('position_arm_sweep_explicit_real_selection_required')
+    if type(real_position_continuous_sweep) is not bool or (real_position_continuous_sweep and not real_position_arm_sweep):
+        raise ValueError('position_continuous_sweep_explicit_real_selection_required')
+    if type(real_position_grasp_controls) is not bool or (real_position_grasp_controls and not real_position_continuous_sweep):
+        raise ValueError('position_grasp_controls_explicit_real_selection_required')
     if type(docker_simulation) is not bool:raise ValueError('invalid_docker_simulator_selection')
     if docker_test_container is not None and not docker_simulation:raise ValueError('docker_simulator_explicit_selection_required')
     if docker_simulation:
@@ -123,6 +134,10 @@ def build_backend(
             position_model=real_position_model,authorize=real_position_authorize,
             allow_vr=real_position_vr,
             allow_pitch=real_position_pitch,
+            arm_sweep=real_position_arm_sweep,
+            continuous_sweep=real_position_continuous_sweep,
+            grasp_controls=real_position_grasp_controls,
+            clock=(PerformanceClock() if real_position_continuous_sweep else MonotonicClock()).now_ns,
             event_callback=recorder.write_event)
     if type(offline_finite_position) is not bool:raise ValueError('invalid_finite_position_selection')
     if offline_finite_position:
@@ -273,6 +288,9 @@ def create_app(
     real_position_model=None,
     real_position_vr: bool = False,
     real_position_pitch: bool = False,
+    real_position_arm_sweep: bool = False,
+    real_position_continuous_sweep: bool = False,
+    real_position_grasp_controls: bool = False,
     docker_simulation: bool = False,
     docker_test_container: str | None = None,
 ) -> FastAPI:
@@ -287,7 +305,8 @@ def create_app(
         diagnostics = DiagnosticsStore()
         recorder = DiagnosticsRecorder(
             build_recorder(runtime_settings, runtime_backend,
-                **({'target_strategy':'finite_position_web'} if real_finite_position else {})),
+                **({'target_strategy':'finite_position_web'} if real_finite_position else {}),
+                **({'server_clock':'time.perf_counter_ns'} if real_position_continuous_sweep else {})),
             diagnostics,
         )
         backend = build_backend(
@@ -307,6 +326,9 @@ def create_app(
             real_position_model=real_position_model,
             real_position_vr=real_position_vr,
             real_position_pitch=real_position_pitch,
+            real_position_arm_sweep=real_position_arm_sweep,
+            real_position_continuous_sweep=real_position_continuous_sweep,
+            real_position_grasp_controls=real_position_grasp_controls,
             docker_simulation=docker_simulation,
             docker_test_container=docker_test_container,
         )
@@ -314,6 +336,8 @@ def create_app(
         if docker_simulation:
             from app.digital_twin.docker_runtime import DockerClock
             control_clock=DockerClock()
+        elif real_position_continuous_sweep:
+            control_clock=PerformanceClock()
         else:control_clock=offline_position_clock if offline_finite_position and offline_position_clock is not None else MonotonicClock()
         preparation_enabled = bool(
             getattr(backend, 'supports_prepare_on_arm', False)

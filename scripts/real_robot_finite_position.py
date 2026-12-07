@@ -34,11 +34,45 @@ def runtime_hashes():
     return values
 
 
-def prepare(config,reference_survey,ready_pose,output,*,expires=None,arrival_policy='strict'):
+def _ar_return_start(settings, model, reference):
+    from app.robots.finite_position_plan import angle
+    from app.robots.base import BackendCommandError
+    from app.robots.lebai_codec import joint_vector
+    from app.schemas.messages import Pose
+
+    if settings.control.max_joint_speed_radps<.05 or settings.control.max_joint_acceleration_radps2<.2:
+        raise ValueError('ready_return_control_profile')
+    start=tuple(reference['final']['q'])
+    feedback_rows=[row['raw'] for row in reference['calls'] if row['method']=='get_kin_data']
+    for observation, raw in zip((reference['initial'],reference['final']),feedback_rows,strict=True):
+        feedback=Pose.model_validate(observation['tcp'])
+        p,q=model.forward(observation['q'])
+        try:
+            target_q=joint_vector(raw['target_joint_pose'],'target_joint_pose')
+            target_qd=joint_vector(raw['target_joint_speed'],'target_joint_speed')
+            target_qdd=joint_vector(raw['target_joint_acc'],'target_joint_acc')
+        except BackendCommandError as error:
+            raise ValueError('ready_return_start_feedback') from error
+        if (observation['state']!='IDLE' or any(observation['qd']) or any(observation['qdd'])
+                or math.dist(p,feedback.p)>.0005 or angle(q,feedback.q)>math.radians(.25)
+                or any(abs(a-b)>.001 for a,b in zip(target_q,start,strict=True))
+                or any(target_qd) or any(target_qdd)):
+            raise ValueError('ready_return_start_feedback')
+    return start
+
+
+def prepare(config,reference_survey,ready_pose,output,*,expires=None,arrival_policy='strict',
+            continuous_sweep=False,prepare_to_ready=False,bind_ready_return=False,independent_return_progress=False):
     position_arrival_policy(arrival_policy)
     from app.config import Settings,REAL_ROBOT_CONFIRMATION
     from app.robots.lebai_codec import pose_from_lebai
     from app.commissioning.native_jog_site_scope import site_address
+    if prepare_to_ready and not continuous_sweep:
+        raise ValueError('ready_return_requires_continuous_sweep')
+    if bind_ready_return and not prepare_to_ready:
+        raise ValueError('ready_return_path_requires_preparation')
+    if independent_return_progress and not bind_ready_return:
+        raise ValueError('independent_return_requires_bound_path')
     config,reference_survey,ready_pose=(Path(p).resolve(strict=True) for p in (config,reference_survey,ready_pose))
     admission=reference_survey.with_name('admission.json').resolve(strict=True)
     output=Path(output).resolve()
@@ -53,9 +87,13 @@ def prepare(config,reference_survey,ready_pose,output,*,expires=None,arrival_pol
         if previous is None:os.environ.pop('VR4ARM_REAL_ROBOT_CONFIRM',None)
         else:os.environ['VR4ARM_REAL_ROBOT_CONFIRM']=previous
     s=settings.lebai
+    speed_limit,acceleration_limit=.05,.2
+    if continuous_sweep:
+        from app.control.docker_grasp_session import SWEEP_JOINT_SPEEDS, SWEEP_MAX_ACCELERATION
+        speed_limit,acceleration_limit=SWEEP_JOINT_SPEEDS[-1],SWEEP_MAX_ACCELERATION
     if (settings.backend!='lebai' or s is None or s.mode!='control'
-            or not 0<s.control.max_joint_speed_radps<=.05
-            or not 0<s.control.max_joint_acceleration_radps2<=.2):
+            or not 0<s.control.max_joint_speed_radps<=speed_limit
+            or not 0<s.control.max_joint_acceleration_radps2<=acceleration_limit):
         raise ValueError('position_site_control_profile_required')
     site_address(s.ip)
     if s.ip=='127.0.0.1':raise ValueError('position_site_private_target_required')
@@ -65,19 +103,31 @@ def prepare(config,reference_survey,ready_pose,output,*,expires=None,arrival_pol
         if (selected['selection']!='operator_selected_current_working_ready_pose' or selected['raw_state']!='IDLE'
                 or selected['source']['target_ip']!=s.ip or tuple(selected['q_rad'])!=s.teleop_ready_q
                 or selected['tool_tcp_setting']!=asdict(s.expected_tcp)
-                or max(abs(a-b) for a,b in zip(reference['initial']['q'],s.teleop_ready_q,strict=True))>.001):
+                or (not continuous_sweep and max(abs(a-b) for a,b in zip(
+                    reference['initial']['q'],s.teleop_ready_q,strict=True))>.001)):
             raise ValueError
         pose=pose_from_lebai(selected['actual_tcp_pose'])
-        if any(lo<p-.01-1e-9 or hi>p+.01+1e-9 for lo,p,hi in zip(s.startup_tcp_min_m,pose.p,s.startup_tcp_max_m,strict=True)):
+        if (not continuous_sweep and any(lo<p-.01-1e-9 or hi>p+.01+1e-9
+                for lo,p,hi in zip(s.startup_tcp_min_m,pose.p,s.startup_tcp_max_m,strict=True))):
             raise ValueError
         if any(not lo<=p<=hi for lo,p,hi in zip(s.startup_tcp_min_m,pose.p,s.startup_tcp_max_m,strict=True)):
             raise ValueError
+        return_start=_ar_return_start(s,model,reference) if prepare_to_ready else None
+        return_path=None
+        if return_start is not None:
+            from app.control.real_arm_sweep import bind_ready_return_path, check_ready_return_paths
+
+            if bind_ready_return:
+                return_path=bind_ready_return_path(s,model,return_start,independent_progress=independent_return_progress)
+            else:
+                check_ready_return_paths(s,model,(return_start,))
     except (ValueError,KeyError,TypeError,AttributeError):
         raise ValueError('position_site_saved_ready_or_workspace_rejected') from None
     if any(sha(p)!=h for p,h in hashes.items()):raise ValueError('position_site_inputs_changed_during_prepare')
     return dict(config=config,reference_survey=reference_survey,reference_admission=admission,ready_pose=ready_pose,
         output=output,settings=s,model=model,input_hashes=hashes,runtime_hashes=runtime_hashes(),
-        authorization_expires_utc=expires,arrival_policy=arrival_policy)
+        authorization_expires_utc=expires,arrival_policy=arrival_policy,return_start_q=return_start,
+        return_path=return_path)
 
 
 def preview(p):
@@ -118,7 +168,12 @@ def preview(p):
 
 
 def metadata(paths):
-    return [(str(p),s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns) for p in map(Path,paths) for s in (p.stat(),)]
+    rows = []
+    for path in paths:
+        p = path if isinstance(path, Path) else Path(path)
+        s = p.stat()
+        rows.append((str(p), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    return rows
 
 
 class Inputs:

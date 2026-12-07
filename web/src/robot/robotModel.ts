@@ -127,9 +127,8 @@ function createGripperController(
 }
 
 function resolvePublicAsset(path: string): string {
-  const rawBase = import.meta.env.BASE_URL || './';
-  const normalizedBase = rawBase === '/' ? './' : rawBase;
-  const base = normalizedBase.endsWith('/') ? normalizedBase : `${normalizedBase}/`;
+  const publicBase = import.meta.env.BASE_URL || '/';
+  const base = publicBase.endsWith('/') ? publicBase : `${publicBase}/`;
   return `${base}${path}`;
 }
 
