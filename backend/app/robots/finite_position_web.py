@@ -440,7 +440,8 @@ class RealFinitePositionAdapter(_FinitePositionCore):
                 failure='prepare_failed',authorize=authorize,require_finished_idle=True,
                 acceleration_limit=.2,validate_progress=self._check_sweep_return_progress,
                 settled_feedback=self._sweep_return_settled_feedback,
-                stable_joint_drift_rad=BOUND_READY_STABLE_DRIFT_RAD if bound else None)
+                stable_joint_drift_rad=BOUND_READY_STABLE_DRIFT_RAD if bound else None,
+                use_joint_move_task_feedback=direct)
             if self._sweep_return_page_fault is not None:
                 raise BackendCommandError(self._sweep_return_page_fault)
             if bound:self._bound_return_anchor=anchor

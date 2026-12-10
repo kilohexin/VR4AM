@@ -14,7 +14,7 @@ from app.control.transactional_settings import PursuitSettings, SegmentedSetting
 from app.control.target_strategy import (
     DefaultTargetStrategy, TargetContext, TargetLifecycle, TargetStrategy, TargetUpdate,
 )
-from app.recording.base import RecorderSink
+from app.recording.base import RecorderSink, try_record_event_nowait
 from app.recording.commissioning import RecorderUnavailable
 from app.robots.base import (
     BackendCommandError,
@@ -485,6 +485,27 @@ class RobotControl:
             and not received.frame.right.grip
         )
 
+    def _record_sweep_prepare_revocation(self, episode: RecoveryEpisode, source: str) -> None:
+        if getattr(self.backend, 'position_real_continuous_sweep', False) is not True:
+            return
+        now_ns = self.clock.now_ns()
+        received = self.latest.snapshot()
+        frame = None if received is None else received.frame
+        try_record_event_nowait(self.recorder, {
+            'kind': 'sweep_prepare_revoked',
+            'source': source,
+            'phase': self._recovery_phase,
+            'move_entered': self.backend.sweep_prepare_entered,
+            'generation_changed': self._control_generation != episode.control_generation,
+            'frame_age_ms': None if received is None else (now_ns - received.received_ns) / 1_000_000,
+            'frame_seq': None if frame is None else frame.seq,
+            'same_frame_session': None if frame is None else frame.session_id == episode.session_id,
+            'tracking_valid': None if frame is None else frame.tracking_valid,
+            'visibility': None if frame is None else frame.visibility,
+            'grip_pressed': None if frame is None else frame.right.grip,
+            'grip_release_pending': self.latest.grip_release_count != self._observed_grip_release_count,
+        }, now_ns)
+
     async def _prepare_and_arm(self) -> None:
         # Only an explicit operator request enters this path. Connection and reconnect
         # never prepare. The original recovery owns joint writes and stopping.
@@ -595,6 +616,9 @@ class RobotControl:
     async def disarm(self) -> None:
         if self.machine.mode in {TeleopMode.STALE, TeleopMode.FAULT}:
             return
+        episode = self._preparation_episode
+        if episode is not None:
+            self._record_sweep_prepare_revocation(episode, 'disarm_request')
         self._disarm_in_progress = True
         self.last_target = None
         try:
@@ -1017,6 +1041,9 @@ class RobotControl:
         if episode is not None and not self._preparation_is_current(episode):
             # Recovery normally suppresses control ticks. Preparation still
             # needs the original 100-ms input lease and immediate stop revoke.
+            # Another stop may have already changed the generation. Record
+            # this observation without attributing that stop to the watchdog.
+            self._record_sweep_prepare_revocation(episode, 'preparation_guard_observed')
             self._preparation_episode = None
             if await self._revoke_idle_sweep_preparation():
                 return

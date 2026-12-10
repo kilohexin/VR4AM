@@ -282,6 +282,7 @@ def test_rejected_release_does_not_clear_the_shared_hold():
     (True, None, 'current_outside'), (True, None, 'current_start_changed'),
     (False, None, 'operator_outside'), (False, None, 'operator_ready'),
     (False, None, 'operator_stop'), (False, None, 'operator_stop_late_settle'),
+    (False, None, 'operator_watchdog_running_read_timeout'),
 ])
 async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_grip(changing, gap, return_to_ready, monkeypatch):
     from dataclasses import asdict, replace
@@ -305,7 +306,9 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
     bound_return = isinstance(return_to_ready, str) and return_to_ready.startswith('bound_')
     from_current = return_to_ready in ('current_return', 'current_ready', 'current_outside', 'current_start_changed')
     late_stop_settle = return_to_ready == 'operator_stop_late_settle'
-    operator_stop = return_to_ready == 'operator_stop' or late_stop_settle
+    replay = return_to_ready == 'operator_watchdog_running_read_timeout'
+    operator_stop = return_to_ready == 'operator_stop' or late_stop_settle or replay
+    running_status_entered = asyncio.Event()
     operator_return = return_to_ready in ('operator_outside', 'operator_ready') or operator_stop
     independent = from_current or return_to_ready in ('bound_independent_progress','bound_ready_before_return',
                                       'bound_rearm','bound_rearm_away')
@@ -353,7 +356,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
 
         def advance(self):
             super().advance()
-            if self.running_motion:
+            if self.start_ns is not None and self.running_motion:
                 self.running_motion = len(self.write_calls)
             if self.start_ns is None:
                 for side in ('actual', 'target'):
@@ -418,6 +421,9 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             return 100
 
         async def get_motion_state(self, motion_id):
+            if replay and self.running_motion and self.robot_state == 'MOVING':
+                running_status_entered.set()
+                await asyncio.sleep(.211)
             if (return_to_ready is True and not self.delayed_finished
                     and self.ready_move_start_ns is not None
                     and clock.now_ns()-self.ready_move_start_ns >= 500_000_000):
@@ -460,7 +466,12 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             if gap == 'short':
                 pause_stop_entered.set()
                 await release_pause_stop.wait()
+            retained_motion = self.running_motion
             await super().stop_move()
+            if replay:
+                # The log records a returned stop and a final retained task.
+                clock.advance_ms(454.)
+                self.running_motion = retained_motion
             if self.edge_excursion_m is not None:
                 if gap in ('edge_rest_outside', 'edge_rest_hard', 'edge_braking_hard'):
                     self.edge_rest_excursion_m = .0018317 if gap == 'edge_rest_outside' else .005
@@ -508,6 +519,13 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
         assert ip == settings.ip
         return WindowClient(client, window)
     diagnostics = []
+    revocations = []
+
+    class Recorder(NoopRecorder):
+        def try_write_event(self, event, _clock_ns):
+            if event['kind'] == 'sweep_prepare_revoked':
+                revocations.append(event)
+            return True
 
     async def record(event, _clock_ns):
         if event["kind"] == "real_sweep_towardj_target":
@@ -531,7 +549,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
     adapter = RealFinitePositionAdapter(settings, client_factory=factory, position_model=model,
         authorize=window.check, allow_vr=True, arm_sweep=True, continuous_sweep=True,
         clock=clock.now_ns, sleep=sleep_with_frames, event_callback=record)
-    control = RobotControl(backend=adapter, latest=LatestVRFrame(), clock=clock, recorder=NoopRecorder(),
+    control = RobotControl(backend=adapter, latest=LatestVRFrame(), clock=clock, recorder=Recorder(),
         prepare_on_arm=True, explicit_preparation=True)
     original_prepare = adapter.prepare
     phases = []
@@ -636,8 +654,20 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             async with asyncio.timeout(2.):
                 preparation_task = asyncio.create_task(control.prepare())
                 try:
-                    await return_poll_started.wait()
-                    await control.disarm()
+                    if replay:
+                        watched = {asyncio.create_task(event.wait())
+                                   for event in (return_poll_started, running_status_entered)}
+                        try:
+                            await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+                            clock.advance_ms(101.)
+                            await control.tick()
+                        finally:
+                            for task in watched:
+                                task.cancel()
+                            await asyncio.gather(*watched, return_exceptions=True)
+                    else:
+                        await return_poll_started.wait()
+                        await control.disarm()
                 finally:
                     release_return_poll.set()
                     with pytest.raises(RuntimeError, match='arm_prepare'):
@@ -646,6 +676,18 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             assert control.finite_position_session is None
             assert adapter._latched_fault is None
             assert [call[0] for call in client.write_calls] == ['movej', 'stop_move']
+            if replay:
+                assert not running_status_entered.is_set()
+                transaction = adapter._stop_transaction
+                assert transaction.confirmed
+                assert transaction.stable_anchor.raw_running_motion == 1
+                assert transaction.stable_anchor.motion_state == 'FINISHED'
+                assert not adapter._snapshot_calls.unknown_methods
+                assert revocations[-1]['source'] == 'preparation_guard_observed'
+                assert not revocations[-1]['generation_changed']
+                assert revocations[-1]['frame_age_ms'] >= 100.
+                return
+            assert revocations[-1]['source'] == 'disarm_request'
             if late_stop_settle:
                 assert clock.now_ns()-client.stop_reply_ns>500_000_000
                 client.stop_reply_ns = None

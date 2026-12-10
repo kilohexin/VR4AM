@@ -1061,6 +1061,7 @@ class RealLebaiAdapter:
         validate_progress: Callable[[LebaiSnapshot, int], None] | None = None,
         settled_feedback: Callable[[LebaiSnapshot], bool] | None = None,
         stable_joint_drift_rad: float | None = None,
+        use_joint_move_task_feedback: bool = False,
     ) -> JointVector:
         client = self._client
         owner = self._snapshot_calls
@@ -1168,29 +1169,38 @@ class RealLebaiAdapter:
             require_current()
             if validate_progress is not None:
                 validate_progress(snapshot, motion_id)
-            async with self._sdk_lock:
-                require_current()
-                try:
-                    async def read_recovery_state_if_current():
-                        require_current()
-                        return await client.get_motion_state(motion_id)
-                    if validate_progress is None:
-                        motion_state = await asyncio.wait_for(read_recovery_state_if_current(), timeout=.20)
-                    else:
-                        motion_state = await self._timed(
-                            'get_motion_state', read_recovery_state_if_current, {},
-                            timeout_error='sdk_timeout:get_motion_state')
+            if (use_joint_move_task_feedback and snapshot.robot_state is BackendState.MOVING
+                    and snapshot.running_motion == motion_id):
+                # Fresh feedback identifies this exact task as still active.
+                # The progress guard has already checked state, pose and ownership.
+                motion_state = None
+            elif (use_joint_move_task_feedback and snapshot.raw_running_motion == motion_id
+                    and snapshot.motion_state is not None):
+                motion_state = snapshot.motion_state
+            else:
+                async with self._sdk_lock:
                     require_current()
-                except _RecoveryRevoked:
-                    raise
-                except TimeoutError:
-                    raise BackendCommandError(
-                        "sdk_timeout:get_motion_state"
-                    ) from None
-                except Exception:
-                    raise BackendCommandError(
-                        "sdk_call_failed:get_motion_state"
-                    ) from None
+                    try:
+                        async def read_recovery_state_if_current():
+                            require_current()
+                            return await client.get_motion_state(motion_id)
+                        if validate_progress is None:
+                            motion_state = await asyncio.wait_for(read_recovery_state_if_current(), timeout=.20)
+                        else:
+                            motion_state = await self._timed(
+                                'get_motion_state', read_recovery_state_if_current, {},
+                                timeout_error='sdk_timeout:get_motion_state')
+                        require_current()
+                    except _RecoveryRevoked:
+                        raise
+                    except TimeoutError:
+                        raise BackendCommandError(
+                            "sdk_timeout:get_motion_state"
+                        ) from None
+                    except Exception:
+                        raise BackendCommandError(
+                            "sdk_call_failed:get_motion_state"
+                        ) from None
             if str(motion_state).upper() in {"ERROR", "FAILED", "CANCELLED"}:
                 raise BackendCommandError(failure)
             now_ns = self._clock()
