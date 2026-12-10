@@ -147,6 +147,10 @@ export function describeVrSafety(
   if (summary.backend==='LEBAI' && summary.arFeedback) {
     core.footer='A 解锁/准备 · B 停止 · 右 Grip 半圆跟随 · 左 X/Y 预览夹爪，松键发送';
   }
+  if (finite?.phase === 'hold' && finite.reason === 'grasp_workspace_limit' && !state.stopPending && !state.fault) {
+    core.title = '已到平移边界';
+    core.instruction = '停稳后松开 Grip，再握持向内退回';
+  }
   const statusLine = formatRuntimeSummary(summary)
     + (summary.robotFeedbackAgeMs == null ? '' : ` · 反馈 ${Math.round(summary.robotFeedbackAgeMs)} ms`)
     + (target ? ' · 分段候选 · 未真机验收' : '');

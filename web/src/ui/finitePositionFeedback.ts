@@ -28,6 +28,7 @@ function holdTitle(status:FinitePositionStatus|null|undefined):string|null {
   case 'pvat_planning_lag':return '位姿规划暂时跟不上，请松开 Grip 后重新握持';
   case 'pvat_ik_branch':return '姿态目标变化过大，请松开 Grip 后缩小动作重握';
   case 'position_input_expired':return '手柄输入中断，请松开后重新按住';
+  case 'grasp_workspace_limit':return '触边已暂停，请松开 Grip 后向内退回';
   case 'position_workspace':return '工作区边界';
   case 'position_joint_limit':return '关节边界';
   case 'position_pitch_limit':return '俯仰角度边界';

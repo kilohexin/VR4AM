@@ -7,9 +7,10 @@ import {enteredFiniteHold} from '../ui/finitePositionFeedback';
 const REAL_CLAW_RATE=0.45;
 const REAL_CLAW_MIN_INTERVAL_MS=80;
 
-function isRealSweepInputHold(state:RobotStateMessage|null):boolean {
+function isRealSweepReleaseHold(state:RobotStateMessage|null):boolean {
  return state?.backend==='LEBAI'&&state.finite_position?.continuous_sweep===true
-  &&state.finite_position.phase==='hold'&&state.finite_position.reason==='position_input_expired';
+  &&state.finite_position.phase==='hold'
+  && (state.finite_position.reason==='position_input_expired'||state.finite_position.reason==='grasp_workspace_limit');
 }
 
 export function finiteXRTransportFrame(frame:VRFrame,includeToolTrigger=false):VRFrame {
@@ -57,7 +58,7 @@ export class FiniteXRInput {
   this.state=state;this.receivedAt=receivedAt;
   if(enteredHold){
    this.cancelRealClawPreview();
-   if(!isRealSweepInputHold(state))this.position.release();
+   if(!isRealSweepReleaseHold(state))this.position.release();
    this.anchor=null;this.gesture.reset();this.mustRelease=true;this.poseFollowing=false;this.poseGripDown=true;this.clearSweep();
   }
  }
@@ -126,7 +127,7 @@ export class FiniteXRInput {
   this.lastTime=frame.client_mono_ms;
   const displayWindow=s.backend==='LEBAI_DOCKER'&&s.finite_position?.policy==='finite_position_docker'?500:100;
   const feedbackFresh=t>=this.receivedAt&&t-this.receivedAt<displayWindow;
-  if(isRealSweepInputHold(s)){
+  if(isRealSweepReleaseHold(s)){
    this.cancelRealClawPreview();
    if(!frame.right.grip&&feedbackFresh&&s.robot_state==='IDLE'){
     this.position.release(true);this.mustRelease=false;

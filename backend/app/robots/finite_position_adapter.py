@@ -101,8 +101,8 @@ class _FinitePositionCore(RealLebaiAdapter):
             and all(marker[i] is current[i] for i in (0,1,3,4))
             and marker[2]==current[2] and marker[5]==current[5])
 
-    def _position_feedback_limits(self,s,*,acceleration_monitor=None,joint_speed_limit=None):
-        fault=self._motion_boundary_fault(s)
+    def _position_feedback_limits(self,s,*,acceleration_monitor=None,joint_speed_limit=None,workspace_contains=None):
+        fault=self._motion_boundary_fault(s,workspace_contains=workspace_contains)
         if fault:raise ValueError('position_'+fault)
         if not self._joints_inside_limits(s.target_q):raise ValueError('position_joint_outside_soft_limits')
         speed=self.settings.control.max_joint_speed_radps if joint_speed_limit is None else joint_speed_limit

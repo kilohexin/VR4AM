@@ -266,6 +266,9 @@ def test_rejected_release_does_not_clear_the_shared_hold():
 @pytest.mark.parametrize('changing,gap,return_to_ready', [
     (False, None, False), (True, None, False), (True, 'short', False),
     (True, 'unknown_stop', False), (True, None, True),
+    (True, 'edge_recover', False), (True, 'edge_fault', False),
+    (True, 'edge_unknown', False), (True, 'edge_rest_outside', False), (True, 'edge_rest_hard', False),
+    (True, 'edge_braking_hard', False), (True, 'edge_combined_rate', False), (True, 'edge_rest_target', False),
     (True, None, 'start_changed'), (True, None, 'tracking_lost'), (True, None, 'unknown_receipt'),
     (True, None, 'late_receipt'), (True, None, 'watchdog_revoked_before_entry'),
     (True, None, 'prepare_revoked_before_entry'),
@@ -343,6 +346,9 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             self.stop_reply_ns = None
             self.show_page_deviation = False
             self.observed_asymmetric_progress = False
+            self.edge_excursion_m = None
+            self.edge_rest_excursion_m = None
+            self.edge_rest_target = False
             self.advance()
 
         def advance(self):
@@ -428,6 +434,20 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                 clock.advance_ms(100)
                 heartbeat()
             feedback = await super().get_kin_data()
+            excursion = self.edge_excursion_m if self.running_motion else self.edge_rest_excursion_m
+            if excursion is not None:
+                actual = feedback['actual_tcp_pose']
+                upper = settings.startup_tcp_max_m[2]
+                feedback['actual_tcp_pose'] = dict(actual, z=upper+excursion)
+                if self.running_motion:
+                    feedback['target_tcp_pose'] = dict(feedback['target_tcp_pose'], z=upper+.00722)
+                    if gap == 'edge_combined_rate':
+                        feedback['actual_joint_speed'] = [10.,0.,0.,0.,0.,0.]
+                elif gap == 'edge_braking_hard':
+                    self.edge_rest_excursion_m = None
+            if self.edge_rest_target:
+                feedback['target_tcp_pose'] = dict(feedback['target_tcp_pose'],
+                    z=settings.startup_tcp_max_m[2]+.00722)
             if (late_stop_settle and self.stop_reply_ns is not None
                     and clock.now_ns()-self.stop_reply_ns >= 217_000_000):
                 tcp = feedback['actual_tcp_pose']
@@ -435,12 +455,17 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             return feedback
 
         async def stop_move(self):
-            if gap == 'unknown_stop':
+            if gap in ('unknown_stop', 'edge_unknown'):
                 raise RuntimeError('no stop receipt')
             if gap == 'short':
                 pause_stop_entered.set()
                 await release_pause_stop.wait()
             await super().stop_move()
+            if self.edge_excursion_m is not None:
+                if gap in ('edge_rest_outside', 'edge_rest_hard', 'edge_braking_hard'):
+                    self.edge_rest_excursion_m = .0018317 if gap == 'edge_rest_outside' else .005
+                self.edge_rest_target = gap == 'edge_rest_target'
+                self.edge_excursion_m = None
             if late_stop_settle:
                 clock.advance_ms(429)
                 self.stop_reply_ns = clock.now_ns()
@@ -723,6 +748,61 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             timing = event['diagnostic_timing']
             assert timing['clock'] == 'time.perf_counter_ns'
             assert timing['sdk_await_started_ns'] <= native_ns <= timing['sdk_await_completed_ns']
+        if gap and gap.startswith('edge_'):
+            generation = control.control_generation
+            assert client.running_motion and client.running_motion in session.owned
+            count = window.native_entries['towardj']
+            client.edge_excursion_m = .005 if gap == 'edge_fault' else .0018317
+            async with asyncio.timeout(2):
+                while session.busy:
+                    heartbeat()
+                    await asyncio.sleep(.01)
+            await control.tick()
+            assert window.native_entries['stop_move'] == 1
+            assert window.native_entries['towardj'] == count
+            if gap in ('edge_fault', 'edge_rest_hard', 'edge_braking_hard'):
+                assert control._fault == 'position_tcp_outside_startup_envelope'
+                return
+            if gap == 'edge_combined_rate':
+                assert control._fault == 'position_reported_rate_limit'
+                return
+            if gap == 'edge_unknown':
+                assert control._fault == 'stop_unverified'
+                assert control.finite_position_session is session
+                return
+            if gap in ('edge_rest_outside', 'edge_rest_target'):
+                assert control.mode is TeleopMode.DISARMED
+                assert control._fault is None
+                assert control.finite_position_session is None
+                with pytest.raises(ValueError, match='position_not_prepared'):
+                    offer((0.,0.,0.))
+                return
+            replacement = control.finite_position_session
+            assert control._fault is None
+            assert replacement is not session
+            assert control.control_generation != generation
+            assert replacement.phase == 'hold'
+            assert replacement.reason == 'grasp_workspace_limit'
+            with pytest.raises(ValueError, match='requires_release'):
+                offer((0.,0.,0.))
+            offer()
+            offer((0.,0.,0.))
+            await control.tick()
+            for i in range(16):
+                offer((-i*.0005,0.,-i*.00015))
+                await asyncio.sleep(.016)
+                clock.advance_ms(16)
+            assert window.native_entries['towardj'] > count
+            assert all(session.workspaces['side'].contains_feedback(model.forward(call[1])[0])
+                       for call in client.write_calls if call[0]=='towardj')
+            offer()
+            async with asyncio.timeout(2):
+                while replacement.busy:
+                    heartbeat()
+                    await asyncio.sleep(.016)
+                    clock.advance_ms(16)
+            assert replacement.phase == 'ready', replacement.reason
+            return
         if gap:
             generation = control.control_generation
             last_input = session.gate.latest.received_ns
@@ -819,7 +899,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             try:
                 await adapter.disconnect()
             except BackendCommandError as error:
-                assert ((gap == 'unknown_stop' and str(error) == 'sdk_call_failed:stop_move')
+                assert ((gap in ('unknown_stop','edge_unknown') and str(error) == 'sdk_call_failed:stop_move')
                         or (return_to_ready in ('unknown_receipt','late_receipt') and str(error) == 'stop_unverified'))
                 assert adapter._client is None
 

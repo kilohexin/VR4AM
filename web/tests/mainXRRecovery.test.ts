@@ -88,3 +88,33 @@ it.each(['unsupported','support-query','denied','reference-space','renderer','te
  feedback('FAULT',{fault:'stop_unverified'});frame();
  expect(up.disabled).toBe(true);expect(button('.command-button--arm').disabled).toBe(true);
 },15000);
+it('allows closing the real connection even when a fault cannot be reset',async ()=>{
+ const url=window.location.pathname;
+ window.history.replaceState(null,'','/teleop/real/');
+ vi.stubGlobal('isSecureContext',true);
+ vi.stubGlobal('WebSocket',MemorySocket);
+ Object.defineProperty(navigator,'xr',{configurable:true,value:{}});
+ document.body.innerHTML='<div id="app"></div>';
+ try {
+  await import('../src/main');
+  const connection=document.querySelector<HTMLButtonElement>('.console-entry-button')!;
+  expect(connection.textContent).toBe('连接真机');
+  connection.click();
+  const wire=MemorySocket.current;
+  wire.open();
+  wire.receive({...fixture,backend:'LEBAI',real_robot_mode:'control',mode:'FAULT',
+   fault:'position_tcp_outside_startup_envelope',preparation_required:true,
+   preparation_unlocked:false,manual_input_ready:false,
+   finite_position:{policy:'finite_position_web',phase:'fault',generation:1,entered_steps:2,motion_id:2,
+    continuous_sweep:true,arm_sweep:true,vr_enabled:true,pitch_enabled:false,hardware_verified:false,
+    reason:'position_tcp_outside_startup_envelope'}});
+  expect(connection.textContent).toBe('断开真机');
+  expect(connection.hidden).toBe(false);
+  expect(connection.disabled).toBe(false);
+  const sent=wire.sent.length;
+  connection.click();
+  expect(wire.readyState).toBe(3);
+  expect(wire.sent).toHaveLength(sent);
+  expect(connection.textContent).toBe('连接真机');
+ } finally {window.history.replaceState(null,'',url);}
+});

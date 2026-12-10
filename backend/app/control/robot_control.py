@@ -1033,8 +1033,10 @@ class RobotControl:
             elif phase in ('ready','draining','hold'):self.machine.observe_grip(False)
             if phase=='fault' and self._fault is None:
                 reason = session.view().reason
-                if reason == 'position_input_expired' and getattr(session, 'short_input_gap', False) and not session.busy:
-                    await self._pause_sweep_after_input_gap(session)
+                boundary = reason == 'grasp_workspace_limit' and getattr(session, 'boundary_pause', False)
+                input_gap = reason == 'position_input_expired' and getattr(session, 'short_input_gap', False)
+                if not session.busy and (boundary or input_gap):
+                    await self._pause_sweep_for_release(session, boundary=boundary)
                 else:
                     await self._enter_fault(reason or 'position_fault')
             return
@@ -1051,15 +1053,16 @@ class RobotControl:
         except (BackendCommandError, SafetyViolation) as error:
             await self._enter_fault(str(error))
 
-    async def _pause_sweep_after_input_gap(self, session) -> None:
+    async def _pause_sweep_for_release(self, session, *, boundary: bool) -> None:
         """A known stop can hand this connection back to a fresh Grip gesture."""
+        stop_reason = StopReason.FAULT if boundary else StopReason.STALE
         self._grip_stop_in_progress = True
         generation = self._control_generation
         self.machine.observe_grip(False)
         try:
-            await session.abort(StopReason.STALE)
+            await session.abort(stop_reason)
             try:
-                confirmed = await self._stop_backend(StopReason.STALE)
+                confirmed = await self._stop_backend(stop_reason)
             except Exception:
                 return  # _stop_backend preserves failed and unknown results.
             if (not confirmed or self._fault or self._stop_unverified or self._pending_stop_completion
@@ -1067,15 +1070,46 @@ class RobotControl:
                     or self._control_generation != generation + 1 or self.finite_position_session is not session):
                 return
             self.backend.position_busy = False
+            if boundary:
+                from app.control.real_arm_sweep import SWEEP_EDGE_PAUSE_MAX_M
+
+                snapshot = self.backend._snapshot
+                fault = 'feedback_missing' if snapshot is None else self.backend._motion_boundary_fault(snapshot)
+                hard_excursion = self.backend.sweep_stop_box_excursion_m > SWEEP_EDGE_PAUSE_MAX_M
+                if hard_excursion or (fault and not session.near_box_excursion(snapshot)):
+                    # Keep the fault but reuse the stop already confirmed.
+                    self.finite_position_session = None
+                    self.machine.fault()
+                    self._fault = 'position_'+(fault or 'tcp_outside_startup_envelope')
+                    if not await self._record_critical('robot_fault', {'reason': self._fault}):
+                        self._latch_recording_fault()
+                    return
+                if fault:
+                    await self._require_preparation_after_boundary_stop()
+                    return
             try:
                 self._install_position_session()
-                self.finite_position_session.inherit_grasp_after_verified_stop(session)
-                self.finite_position_session.require_gap_release(session.headset_session)
-            except Exception:
-                self.finite_position_session = None
-                self._latch_backend_fault('position_binding_unavailable')
+                self.finite_position_session.inherit_grasp_after_verified_stop(session, boundary=boundary)
+                self.finite_position_session.require_gap_release(session.headset_session,
+                    reason='grasp_workspace_limit' if boundary else 'position_input_expired')
+            except (ValueError, RuntimeError):
+                if boundary:
+                    await self._require_preparation_after_boundary_stop()
+                else:
+                    self.finite_position_session = None
+                    self._latch_backend_fault('position_binding_unavailable')
         finally:
             self._grip_stop_in_progress = False
+
+    async def _require_preparation_after_boundary_stop(self) -> None:
+        # The verified stop ended without a valid Grip start. Reuse the
+        # operator-confirmed preparation flow and the existing connection.
+        self.finite_position_session = None
+        previous_mode = self.machine.mode.value
+        self.machine.disarm()
+        if not await self._record_critical('state_transition', {
+                'from': previous_mode, 'to': 'DISARMED', 'reason': 'grasp_workspace_limit'}):
+            self._latch_recording_fault()
 
     async def _consume_grip_release(self) -> bool:
         count = self.latest.grip_release_count
@@ -1801,11 +1835,12 @@ class RobotControl:
         from app.schemas.messages import FinitePositionStatus
         view=self.finite_position_session.view() if self.finite_position_session is not None else PositionView(generation=self._control_generation)
         if (self._grip_stop_in_progress and self._fault is None
-                and getattr(self.finite_position_session,'short_input_gap',False)
+                and (getattr(self.finite_position_session,'short_input_gap',False)
+                     or getattr(self.finite_position_session,'boundary_pause',False))
                 and view.generation!=self._control_generation):
             # Publish the already-revoked input generation during the stop,
             # so the headset drops its outstanding gesture before handling HOLD.
-            view=replace(view,generation=self._control_generation,phase='hold',reason='position_input_expired')
+            view=replace(view,generation=self._control_generation,phase='hold')
         return FinitePositionStatus(**asdict(view),policy=getattr(self.backend,'position_policy','finite_position_offline'),
             arm_sweep=getattr(self.backend,'position_arm_sweep_vr',False) is True,
             continuous_sweep=getattr(self.backend,'position_real_continuous_sweep',False) is True,

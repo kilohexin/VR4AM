@@ -182,7 +182,8 @@ it('rejects a second AR claw preview while its one target is pending',()=>{
  expect(r.claws).toHaveLength(1);
 });
 
-it('keeps a short continuous-sweep gap local and sends release from the new generation only when Grip is up',()=>{
+it.each(['position_input_expired','grasp_workspace_limit'])(
+ 'keeps the continuous-sweep hold %s local and releases only when Grip is up',(reason)=>{
  const r=rig();
  let s:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
   policy:'finite_position_web',arm_sweep:true,continuous_sweep:true}};
@@ -198,7 +199,7 @@ it('keeps a short continuous-sweep gap local and sends release from the new gene
  expect(r.stops).toHaveLength(0);
  expect(r.inputs).toHaveLength(heldCount);
  r.input.reset('xr-finite-recovered',2);
- s={...s,finite_position:{...s.finite_position!,phase:'hold',generation:2,reason:'position_input_expired'}};
+ s={...s,finite_position:{...s.finite_position!,phase:'hold',generation:2,reason}};
  apply(220,true);expect(r.inputs).toHaveLength(heldCount);
  apply(240,false);expect(r.inputs.at(-1)).toMatchObject({kind:'release',generation:2});
  s={...s,finite_position:{...s.finite_position!,phase:'ready',reason:null}};

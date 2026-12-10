@@ -23,6 +23,8 @@ SWEEP_FEEDBACK_LEAD_NS = 25_000_000
 SWEEP_SETTLED_OFFSET_M = .005
 SWEEP_SETTLED_JOINT_RAD = math.radians(.35)
 SWEEP_EDGE_RESERVE_M = .004
+# Measured overshoot eligible for a verified pause, never a command allowance.
+SWEEP_EDGE_PAUSE_MAX_M = .003
 READY_RETURN_PATH_SAMPLES = 201
 READY_RETURN_PATH_JOINT_TOLERANCE_RAD = .005
 READY_RETURN_PATH_TCP_PADDING_M = .003
@@ -181,6 +183,11 @@ class SiteArmSweepWorkspace(ArmSweepWorkspace):
         # face. Measured positions still use the exact configured bounds.
         return tuple(max(lo, min(hi, p)) if lo-1e-12 <= p <= hi+1e-12 else p
                      for p, lo, hi in zip(target, self.lower, self.upper, strict=True))
+
+
+def tcp_box_excursion_m(point, lower, upper):
+    nearest = tuple(min(hi, max(lo, x)) for x, lo, hi in zip(point, lower, upper, strict=True))
+    return math.dist(point, nearest)
 
 
 def make_real_sweep_workspace(settings, center):
@@ -351,6 +358,7 @@ class RealTowardJSweepSession(GraspTrackingSession):
         self.heartbeat = heartbeat
         self.headset_session = None
         self.short_input_gap = False
+        self.boundary_pause = False
         self._wrist_anchor = None
         self._grasp_switch_feedback = None
         super().__init__(adapter, binding, **kwargs)
@@ -440,16 +448,51 @@ class RealTowardJSweepSession(GraspTrackingSession):
         elif self.headset_session is not None and self.phase != 'hold':
             self._headset()
 
-    def require_gap_release(self, headset: str) -> None:
+    def require_gap_release(self, headset: str, *, reason='position_input_expired') -> None:
         self.headset_session = headset
         self.phase = 'hold'
-        self.reason = 'position_input_expired'
+        self.reason = reason
 
-    def inherit_grasp_after_verified_stop(self, previous):
-        if not self.adapter.position_real_grasp_controls:
+    def near_box_excursion(self, sample):
+        if (sample is None or not 0 <= self.clock()-sample.captured_ns < INPUT_NS
+                or self.adapter._motion_boundary_fault(sample, workspace_contains=lambda _: True)
+                or not self.adapter._joints_inside_limits(sample.target_q)):
+            return False
+        workspace = self.workspaces[self.grasp_pose]
+        point = sample.actual_tcp.p
+        excursion = tcp_box_excursion_m(point, workspace.lower, workspace.upper)
+        return (0 < excursion <= SWEEP_EDGE_PAUSE_MAX_M
+                and workspace.sector.contains_feedback(workspace.inverse_frame.apply(point)))
+
+    async def run(self, intent):
+        await super().run(intent)
+        sample = self.adapter._snapshot
+        if (self.phase == 'fault' and self.reason == 'position_tcp_outside_startup_envelope'
+                and not self.closed and intent.sweep is not None and not intent.spin
+                and sample is not None and sample.raw_running_motion in self.owned
+                and self.near_box_excursion(sample)):
+            try:
+                self._headset()
+                self.adapter._position_feedback_limits(sample,
+                    acceleration_monitor=self.sweep_acceleration_monitor,
+                    joint_speed_limit=self.adapter.settings.control.max_joint_speed_radps,
+                    workspace_contains=lambda _: True)
+            except ValueError as exc:
+                self.reason = str(exc)
+                return
+            # The original sample was rejected. Never use it to plan or write
+            # another target. A confirmed stop decides whether Grip can rearm.
+            self.boundary_pause = True
+            self.reason = 'grasp_workspace_limit'
+            self.adapter._schedule_sdk_diagnostic(dict(kind='real_sweep_boundary_pause',
+                generation=self.binding.generation, motion_id=sample.raw_running_motion))
+
+    def inherit_grasp_after_verified_stop(self, previous, *, boundary=False):
+        if not self.adapter.position_real_grasp_controls and not boundary:
             return
         sample = self.adapter._snapshot
-        if (sample is None or not self.quiet(sample) or sample.estop is not None
+        quiet = self.start_is_quiet if boundary else self.quiet
+        if (sample is None or not quiet(sample) or sample.estop is not None
                 or not 0<=self.clock()-sample.captured_ns<INPUT_NS):
             raise ValueError('grasp_recovery_pose_unverified')
         self.grasp_pose = previous.grasp_pose
@@ -460,6 +503,8 @@ class RealTowardJSweepSession(GraspTrackingSession):
                 or angle(orientation,self.orientation_at(self.grasp_pose,point,roll=roll))>ARRIVAL_RAD):
             raise ValueError('grasp_recovery_pose_unverified')
         self.tool_roll = roll
+        if boundary:
+            self._check_sweep_geometry(sample)
 
     def offer(self, intent):
         features = self.adapter.position_real_grasp_controls
@@ -480,6 +525,10 @@ class RealTowardJSweepSession(GraspTrackingSession):
 
     async def snapshot(self, *, following=False):
         snapshot = await super().snapshot(following=following)
+        self._check_sweep_geometry(snapshot)
+        return snapshot
+
+    def _check_sweep_geometry(self, snapshot):
         for joints, feedback in ((snapshot.actual_q, snapshot.actual_tcp),
                                 (snapshot.target_q, snapshot.target_tcp)):
             p, q = self.adapter.position_model.forward(joints)
@@ -488,7 +537,6 @@ class RealTowardJSweepSession(GraspTrackingSession):
             if math.dist(p, feedback.p) > .0005 or angle(q, feedback.q) > math.radians(.25):
                 raise ValueError('position_sweep_model_feedback_mismatch')
             self._check_grasp_switch_feedback(joints,feedback.q)
-        return snapshot
 
     def _check_grasp_switch_feedback(self,joints,orientation):
         if self._grasp_switch_feedback is None:

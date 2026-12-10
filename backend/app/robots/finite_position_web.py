@@ -146,6 +146,7 @@ class RealFinitePositionAdapter(_FinitePositionCore):
         self._bound_return_anchor=None
         self._current_return_path=None
         self._sweep_finished_task=None
+        self.sweep_stop_box_excursion_m=0.
         self._sweep_display=None
         self._web_entry_plan=None;self._web_before_entry=None;self._web_on_entered=None;self._web_move_floor=0
         async def factory(ip):
@@ -287,6 +288,18 @@ class RealFinitePositionAdapter(_FinitePositionCore):
             and sample.running_motion is None and sample.raw_running_motion in (
                 None,0,transaction.stable_anchor.raw_running_motion)
             and all(abs(v)<=BOUND_READY_REST_SPEED_RADPS for v in sample.actual_qd))
+
+    async def _stop_verified(self, reason, diagnostics):
+        try:
+            await super()._stop_verified(reason, diagnostics)
+        finally:
+            if self.position_real_continuous_sweep:
+                from app.control.real_arm_sweep import tcp_box_excursion_m
+
+                self.sweep_stop_box_excursion_m = max(
+                    (tcp_box_excursion_m(row['actual_tcp']['p'], self.settings.startup_tcp_min_m,
+                                         self.settings.startup_tcp_max_m)
+                     for row in diagnostics['samples']), default=0.)
 
     def sweep_prepare_idle_without_motion(self):
         # An unentered prepare task must recheck control authority before it can write.

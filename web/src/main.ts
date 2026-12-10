@@ -234,6 +234,14 @@ function setupUnifiedConsole(): void {
   connectButton.type = 'button';
   connectButton.className = 'command-button console-entry-button';
   connectButton.addEventListener('click', () => {
+    if (environment === 'real' && connectionState) {
+      socket.close();
+      if (xrController.isAR || xrState === 'starting') void xrController.exitVR();
+      socket = createSocket();
+      connectionAttempted = false;
+      updateConsoleEntry();
+      return;
+    }
     if (environment === 'real' && (!window.isSecureContext || !navigator.xr)) {
       hud.showSceneError('请在头显浏览器中打开此 HTTPS 页面，再点击「连接真机」。');
       return;
@@ -311,9 +319,10 @@ function updateConsoleEntry(): void {
     button.setAttribute('aria-pressed', String(target === environment));
     button.disabled = !canSwitchEnvironment();
   }
-  connectButton.textContent = `连接${label}`;
-  connectButton.hidden = ready || xrState === 'active' || xrState === 'starting';
-  connectButton.disabled = connecting || connectionState || connectionStatus.state === 'faulted';
+  const canDisconnect = environment === 'real' && connectionState;
+  connectButton.textContent = canDisconnect ? '断开真机' : `连接${label}`;
+  connectButton.hidden = !canDisconnect && (ready || xrState === 'active' || xrState === 'starting');
+  connectButton.disabled = !canDisconnect && (connecting || connectionState || connectionStatus.state === 'faulted');
   armPanel.vrButton.hidden = environment !== 'docker' || (!ready && xrState !== 'active' && xrState !== 'starting');
   armPanel.setHomeAllowed(environment !== 'real');
   armPanel.setVRAllowed(environment === 'docker' && ready && latestRobotState?.finite_position?.vr_enabled === true);
