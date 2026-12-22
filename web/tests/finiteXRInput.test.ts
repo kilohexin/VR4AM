@@ -183,14 +183,14 @@ it('rejects a second AR claw preview while its one target is pending',()=>{
 });
 
 it.each(['position_input_expired','grasp_workspace_limit'])(
- 'keeps the continuous-sweep hold %s local and releases only when Grip is up',(reason)=>{
+ 'keeps the continuous-sweep hold %s until both Grip and wrist are released',(reason)=>{
  const r=rig();
  let s:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
   policy:'finite_position_web',arm_sweep:true,continuous_sweep:true}};
- const apply=(t:number,grip:boolean)=>{
+ const apply=(t:number,grip:boolean,trigger=0)=>{
   r.setNow(t);r.xr.update(s,t);
   r.xr.apply({v:1,type:'vr_frame',session_id:'quest-test',seq:t,client_mono_ms:t,tracking_valid:true,
-   visibility:'visible',right:{p:[0,1.2,-.45],q:[0,0,0,1],grip,trigger:0}},
+   visibility:'visible',right:{p:[0,1.2,-.45],q:[0,0,0,1],grip,trigger}},
    {p:[0,1.6,0],q:[0,0,0,1]});
  };
  apply(0,false);apply(20,true);apply(40,true);
@@ -201,6 +201,7 @@ it.each(['position_input_expired','grasp_workspace_limit'])(
  r.input.reset('xr-finite-recovered',2);
  s={...s,finite_position:{...s.finite_position!,phase:'hold',generation:2,reason}};
  apply(220,true);expect(r.inputs).toHaveLength(heldCount);
+ apply(230,false,1);expect(r.inputs).toHaveLength(heldCount);
  apply(240,false);expect(r.inputs.at(-1)).toMatchObject({kind:'release',generation:2});
  s={...s,finite_position:{...s.finite_position!,phase:'ready',reason:null}};
  apply(260,true);expect(r.inputs.at(-1)).toMatchObject({kind:'held',generation:2,relative_sweep:[0,0,0]});

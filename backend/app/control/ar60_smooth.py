@@ -145,13 +145,60 @@ class SmoothSweepSession(RealSweep60Session):
             return False
         return super()._sweep_target_changed(*args, **kwargs)
 
+    def _lead_lengths(self, cap, p, goal):
+        yield cap
+        # After the full reach fails, try the ordinary J1 arc before
+        # descending the coarse IK ladder. A 1 mm change in demand used to
+        # remove a 50 mm fallback entirely and produce a 40 -> 50 mm jump.
+        # Never use this shortcut for a pivot, a brake or a mixed-axis aim.
+        r = math.hypot(*p[:2])
+        shorter = [v for v in (.050, .040, .030, .020) if v < cap-.002]
+        if (self.aim_kind == "spatial" and cap > .10*r > FINE
+                and abs(math.hypot(*goal[:2])-r) < 1e-8
+                and abs(goal[2]-p[2]) < 1e-8):
+            # Stay just inside 0.10 rad after frame-transform roundoff.
+            shorter.append((.10 - 1e-9)*r)
+        yield from sorted(shorter, reverse=True)
+        yield min(.014, cap/2)
+        yield min(.007, cap/4)
+
+    def _checked_point(self, w, sample, goal, pt, length):
+        p = sample.actual_tcp.p
+        if math.dist(p,pt) > length+1e-9 or w.clearance(pt) < min(0., w.clearance(p))-1e-9:
+            return None
+        if math.dist(goal,pt) > math.dist(p,goal)+1e-8:
+            return None
+        target = Pose(p=pt, q=self.orientation_at(self.grasp_pose,pt))
+        joints = self.goal_joints(w,target,sample)
+        return None if joints is None else (target, joints)
+
+    def _refine(self, w, sample, goal, length, failed, solution):
+        # A coarse fallback can halve the lead even when just one joint
+        # barely exceeded its local range. Spend at most one more IK check
+        # between the feasible and rejected lengths. Never scale joint targets.
+        p = sample.actual_tcp.p
+        if (self.aim_kind != "spatial" or failed is None or failed <= FINE
+                or self._reverse(w, p, goal)):
+            return solution
+        delta = tuple(a-b for a,b in zip(solution[1], sample.actual_q, strict=True))
+        peak = max(map(abs, delta))
+        if not .001 < peak < .095 or sum(a*b for a,b in zip(delta,sample.actual_qd,strict=True)) < 0:
+            return solution
+        trial = min(failed*.98, length*.095/peak)
+        if trial < length+.0005:
+            return solution
+        point = w.next_target(goal, p, trial)
+        improved = self._checked_point(w, sample, goal, point, trial)
+        if improved and math.dist(goal,point) < math.dist(goal,solution[0].p):
+            return improved
+        return solution
+
     def next_command(self, w, goal, orientation, sample):
         p = sample.actual_tcp.p
         r = math.hypot(*p[:2])
         cap = self.tracking_lead(w, goal, p)
-        lengths = [cap, *(v for v in (.050,.040,.030,.020) if v < cap-.002),
-                   min(.014, cap/2), min(.007, cap/4)]
-        for length in lengths:
+        failed = None
+        for length in self._lead_lengths(cap, p, goal):
             point = w.next_target(goal, p, length)
             options = [point]
             if (self.aim_kind == "slide" and abs(w.heading(point)-w.heading(p))*r > .006
@@ -160,12 +207,11 @@ class SmoothSweepSession(RealSweep60Session):
             for pt in options:
                 if not self._current_grip():
                     return None
-                if math.dist(p,pt) > length+1e-9 or w.clearance(pt) < min(0., w.clearance(p))-1e-9:
-                    continue
-                if math.dist(goal,pt) > math.dist(p,goal)+1e-8:
-                    continue
-                target = Pose(p=pt, q=self.orientation_at(self.grasp_pose,pt))
-                joints = self.goal_joints(w,target,sample)
-                if joints is not None:
-                    return target, joints
+                solution = self._checked_point(w, sample, goal, pt, length)
+                if solution is not None:
+                    if not self._current_grip():
+                        return None
+                    solution = self._refine(w, sample, goal, length, failed, solution)
+                    return solution if self._current_grip() else None
+            failed = length
         return None

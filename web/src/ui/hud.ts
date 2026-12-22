@@ -173,13 +173,14 @@ export class Hud {
     const labels: Record<TeleopConnectionStatus['state'], string> = {
       connected: '已连接',
       occupied: '控制端已被占用，请关闭电脑端网页后重试',
+      ended: '本次会话已结束',
       faulted: '后端故障已锁存，自动重连已停止',
       unreachable: '后端不可达',
       disconnected: '连接已中断',
       reconnecting: '正在重连',
     };
     this.connectionValue.textContent = labels[status.state];
-    if(status.state==='faulted')this.showSceneError(status.message);
+    if(status.state==='faulted'||status.state==='ended')this.showSceneError(status.message);
     this.connectionValue.dataset.tone = status.state === 'connected' ? 'healthy' : 'muted';
     if (status.state !== 'connected') {
       this.setRuntimeIdentity(null, null);

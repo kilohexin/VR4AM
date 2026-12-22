@@ -36,6 +36,7 @@ export type SocketFactory = (url: string) => WebSocket;
 export type TeleopConnectionStatus =
   | {state: 'connected'}
   | {state: 'occupied'; message: string}
+  | {state: 'ended'; message: string}
   | {state: 'faulted'; message: string}
   | {state: 'unreachable'}
   | {state: 'disconnected'}
@@ -184,9 +185,10 @@ export class TeleopSocket {
       try {
         const message: unknown = JSON.parse(event.data);
         if (isConnectionRejectedMessage(message)) {
-          if(message.reason==='backend_fault'){
+          if(message.reason==='backend_fault'||message.reason==='session_ended'){
             this.explicitClose=true;this.socket=null;
-            this.onConnectionChange({state:'faulted',message:message.message});socket.close();return;
+            this.onConnectionChange({state:message.reason==='session_ended'?'ended':'faulted',message:message.message});
+            socket.close();return;
           }
           // A rejected owner must be retired before the next manual click,
           // even if the server has not sent the close handshake yet.

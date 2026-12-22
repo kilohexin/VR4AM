@@ -494,8 +494,10 @@ def test_continuous_real_entry_exposes_shared_settings_and_checks_websocket_orig
             assert not app.state.real_control_session_ended.is_set()
         assert app.state.real_control_session_ended.is_set()
         with browser.websocket_connect(path,headers=headers) as socket:
-            assert socket.receive_json()['type']=='connection_rejected'
+            notice=socket.receive_json()
+            assert notice['type']=='connection_rejected' and notice['reason']=='session_ended'
         assert window.entries['connect']==1
+        assert not any(window.native_entries.get(k) for k in ('towardj','movej','set_claw'))
 
 
 def test_arm_sweep_sdk_wrapper_has_zero_claw_budget():

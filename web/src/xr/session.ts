@@ -388,6 +388,18 @@ export class XRSessionController {
       this.emitFrame(context, nowMs, sample, 'visible', true, headQ, head);
       return;
     }
+    if (context.ar && sample.trackingValid && sample.questFaceButtonsSupported) {
+      // Sample B at headset frequency. An entire tap may fit between two
+      // transport frames. Consume A until released if both are pressed.
+      const stop = takeReleasedEdge(context.stopLatch, sample.stopButton);
+      if (sample.stopButton) {
+        context.armLatch = {pressed: false, releaseSeen: false};
+        if (stop || nowMs-context.lastFrameMs >= FRAME_INTERVAL_MS) {
+          this.emitFrame(context, nowMs, sample, 'visible', stop, headQ, head, stop);
+        }
+        return;
+      }
+    }
     if (!sample.grip && context.lastSample.grip) {
       // Preserve clutch release even if a new press arrives before 60 Hz output.
       this.emitFrame(context, nowMs, sample, 'visible', true, headQ, head);
@@ -432,6 +444,7 @@ export class XRSessionController {
     force = false,
     headQ: Quat | null = null,
     head: Pose|null = null,
+    stopBeforeFrame = false,
   ): void {
     if (!this.ownsLiveContext(context)) return;
     if (!force) context.lastFrameMs = nowMs;
@@ -446,6 +459,8 @@ export class XRSessionController {
     this.options.onControllerSupport?.(
       sample.trackingValid ? sample.questFaceButtonsSupported : null,
     );
+    // Report the physical Grip first so fault reset still sees a held hand.
+    if (stopBeforeFrame) this.options.onStopOrResetRequest?.();
     this.options.onFrame(createVRFrame({
       sessionId: context.sessionId,
       sequence: context.sequence++,
@@ -454,8 +469,8 @@ export class XRSessionController {
       position: sample.p,
       quaternion: sample.q,
       ...(headQ ? {headQ} : {}),
-      grip: sample.grip,
-      trigger: sample.trigger,
+      grip: context.ar && sample.stopButton ? false : sample.grip,
+      trigger: context.ar && sample.stopButton ? 0 : sample.trigger,
       visibility,
     }),head,head?context.workspaceYaw:null);
 
@@ -463,7 +478,8 @@ export class XRSessionController {
       resetFaceLatches(context);
       return;
     }
-    const stopEdge = takeReleasedEdge(context.stopLatch, sample.stopButton);
+    if (context.ar && sample.stopButton) return;
+    const stopEdge = !context.ar && takeReleasedEdge(context.stopLatch, sample.stopButton);
     const armEdge = takeReleasedEdge(context.armLatch, sample.armButton);
     if (stopEdge) this.options.onStopOrResetRequest?.();
     else if (armEdge && !sample.grip) this.options.onArmRequest?.();

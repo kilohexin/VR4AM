@@ -260,7 +260,7 @@ export function isDisarmAckMessage(value:unknown):value is DisarmAckMessage {
 export interface ConnectionRejectedMessage {
   v: typeof PROTOCOL_VERSION;
   type: 'connection_rejected';
-  reason: 'controller_occupied' | 'backend_fault';
+  reason: 'controller_occupied' | 'backend_fault' | 'session_ended';
   message: string;
 }
 
@@ -902,7 +902,7 @@ export function isConnectionRejectedMessage(value: unknown): value is Connection
     hasExactKeys(value, ['v', 'type', 'reason', 'message']) &&
     value.v === PROTOCOL_VERSION &&
     value.type === 'connection_rejected' &&
-    (value.reason === 'controller_occupied' || value.reason === 'backend_fault') &&
+    (value.reason === 'controller_occupied' || value.reason === 'backend_fault' || value.reason === 'session_ended') &&
     typeof value.message === 'string'
   );
 }

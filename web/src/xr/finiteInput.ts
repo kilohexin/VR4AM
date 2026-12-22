@@ -129,7 +129,7 @@ export class FiniteXRInput {
   const feedbackFresh=t>=this.receivedAt&&t-this.receivedAt<displayWindow;
   if(isRealSweepReleaseHold(s)){
    this.cancelRealClawPreview();
-   if(!frame.right.grip&&feedbackFresh&&s.robot_state==='IDLE'){
+   if(!frame.right.grip&&frame.right.trigger<.65&&feedbackFresh&&s.robot_state==='IDLE'){
     this.position.release(true);this.mustRelease=false;
    }else this.mustRelease=true;
    return;

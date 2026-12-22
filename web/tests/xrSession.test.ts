@@ -359,6 +359,32 @@ describe('XRSessionController lifecycle', () => {
     expect(frames.map(f=>f.right.grip)).toEqual([false,true,false,false]);
   });
 
+  it('prioritizes a short AR B tap between published frames even during Grip and A', async()=>{
+    const events:string[]=[];
+    const {controller,session,host,frames,stopRequests,armRequests}=setup({events});
+    Object.defineProperty(session,'environmentBlendMode',{value:'alpha-blend'});
+    await controller.enterAR();
+    const emit=(time:number,b:boolean,a=false)=>{
+      session.inputSources=[questSource({grip:b,b,a,trigger:b?1:0})];
+      host.loop?.(time,{...poseFrame(),getViewerPose:()=>({transform:{
+        position:{x:0,y:1.6,z:0},orientation:{x:0,y:0,z:0,w:1},
+      }})} as unknown as XRFrame);
+    };
+    emit(100,false);
+    events.length=0;
+    emit(108,true,true);
+    expect(events.indexOf('controller:pressed')).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf('stop')).toBeGreaterThan(events.indexOf('controller:pressed'));
+    expect(events.indexOf('stop')).toBeLessThan(events.indexOf('frame'));
+    expect(frames.at(-1)?.right).toMatchObject({grip:false,trigger:0});
+    emit(112,true,true);emit(116,false,true);emit(120,false,true);
+    expect(stopRequests).toHaveLength(1);
+    expect(armRequests).toHaveLength(0);
+    emit(140,false);emit(141,true);emit(165,true);
+    expect(stopRequests).toHaveLength(2);
+    expect(frames.every(f=>!f.right.grip&&!f.right.trigger)).toBe(true);
+  });
+
   it('closes an opaque AR session before starting controller input', async () => {
     const {controller, session, host, statuses} = setup();
     Object.defineProperty(session, 'environmentBlendMode', {value: 'opaque'});

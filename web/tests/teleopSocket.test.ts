@@ -623,3 +623,17 @@ describe('TeleopSocket', () => {
     expect(sockets).toHaveLength(1);
   });
 });
+
+it('reports a retired real owner separately and never reconnects',()=>{
+ vi.useFakeTimers();
+ try {
+  const statuses:TeleopConnectionStatus[]=[];
+  const {client,sockets}=setup(()=>{},s=>statuses.push(s));
+  client.connect();sockets[0].open();
+  sockets[0].message(JSON.stringify({v:1,type:'connection_rejected',reason:'session_ended',message:'已结束'}));
+  sockets[0].closeFromServer();vi.advanceTimersByTime(60_000);
+  expect(statuses.at(-1)).toEqual({state:'ended',message:'已结束'});
+  expect(sockets).toHaveLength(1);
+  client.close();
+ }finally{vi.useRealTimers();}
+});

@@ -859,8 +859,8 @@ async def teleop_websocket(websocket: WebSocket) -> None:
             app.state.teleop_owner = owner_token
     if not owns_connection:
         if retired:
-            await websocket.send_json(dict(v=1,type='connection_rejected',reason='backend_fault',
-                message='本次真机会话已结束。'))
+            await websocket.send_json(dict(v=1,type='connection_rejected',reason='session_ended',
+                message='本次真机会话已结束，请在新会话就绪后刷新。'))
             await websocket.close(code=4410,reason='real_control_session_ended')
             return
         message = "已有控制页面占用，请关闭电脑端网页后重试。"

@@ -188,7 +188,7 @@ xrController = new XRSessionController({
     && (latestRobotState.finite_position?.grip_xyz===true||latestRobotState.finite_position?.arm_sweep===true),
   onController: updateController,
   onArmRequest: () => { if (xrCanOperate()) armPanel.requestXRPrimaryAction(); },
-  onGraspButton:pressed=>{ if (xrCanOperate()) finiteXR.graspButton(pressed); },
+  onGraspButton:pressed=>{ if (xrCanOperate() && (!xrController.isAR || armPanel.isArmed)) finiteXR.graspButton(pressed); },
   onClawHold:(direction,time,tracked)=>{
     if(xrCanOperate()) finiteXR.holdClaw(direction,time,tracked);
     else if(direction===0) finiteXR.holdClaw(0,time,false);
@@ -235,7 +235,13 @@ function setupUnifiedConsole(): void {
   connectButton.className = 'command-button console-entry-button';
   connectButton.addEventListener('click', () => {
     if (environment === 'real' && connectionState) {
+      const hadOwner = latestRobotState?.backend === 'LEBAI';
       socket.close();
+      if (hadOwner) {
+        // Ending the browser connection says nothing about physical stopping.
+        connectionStatus = {state:'ended',message:'已断开，请在新会话就绪后刷新。'};
+        hud.setConnectionStatus(connectionStatus);
+      }
       if (xrController.isAR || xrState === 'starting') void xrController.exitVR();
       socket = createSocket();
       connectionAttempted = false;
@@ -307,6 +313,7 @@ function updateConsoleEntry(): void {
   const states: Record<TeleopConnectionStatus['state'], string> = {
     connected: ready ? '已连接' : '等待设备状态',
     disconnected: connectionAttempted ? '连接已中断' : '未连接',
+    ended: '已断开，等待新会话',
     faulted: '后端故障已锁存',
     occupied: '控制端已被占用',
     unreachable: '后端不可达',
@@ -322,7 +329,7 @@ function updateConsoleEntry(): void {
   const canDisconnect = environment === 'real' && connectionState;
   connectButton.textContent = canDisconnect ? '断开真机' : `连接${label}`;
   connectButton.hidden = !canDisconnect && (ready || xrState === 'active' || xrState === 'starting');
-  connectButton.disabled = !canDisconnect && (connecting || connectionState || connectionStatus.state === 'faulted');
+  connectButton.disabled = !canDisconnect && (connecting || connectionState || connectionStatus.state === 'faulted' || connectionStatus.state === 'ended');
   armPanel.vrButton.hidden = environment !== 'docker' || (!ready && xrState !== 'active' && xrState !== 'starting');
   armPanel.setHomeAllowed(environment !== 'real');
   armPanel.setVRAllowed(environment === 'docker' && ready && latestRobotState?.finite_position?.vr_enabled === true);
@@ -385,6 +392,14 @@ function sendFrame(frame: VRFrame, source: TeleopFrameSource, head?:Pose|null,wo
   if(source==='xr'&&!xrCanOperate())return;
   if(source==='xr'&&latestRobotState?.finite_position){
     if(latestRobotState.finite_position.continuous_sweep){
+      // Keep reporting headset health during a stop. A late ARMED frame
+      // cannot re-authorize the tool or a new Grip until the panel re-arms.
+      if(latestRobotState.backend==='LEBAI' && !armPanel.isArmed
+          && (armPanel.isStopPending || ['ARMED','ACTIVE','HOLD'].includes(latestRobotState.mode))){
+        sendFrameToSocket(finiteXRTransportFrame(frame));
+        refreshArClawPreview();
+        return;
+      }
       const includeToolTrigger=latestRobotState.backend==='LEBAI'
         &&latestRobotState.finite_position.grasp_pose!=null&&latestRobotState.finite_position.spin_enabled===true;
       sendFrameToSocket(finiteXRTransportFrame(frame,includeToolTrigger));
