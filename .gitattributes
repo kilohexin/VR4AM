@@ -1,0 +1,11 @@
+# The offline AR60 release manifest binds the original Windows checkout bytes.
+backend/app/**/*.py text eol=crlf
+scripts/*.py text eol=crlf
+web/src/**/*.ts text eol=crlf
+web/src/**/*.css text eol=crlf
+web/index.html text eol=crlf
+web/package-lock.json text eol=crlf
+web/vite.teleop.config.ts text eol=crlf
+web/scripts/ar60Proxy.mjs text eol=crlf
+web/public/favicon.svg text eol=crlf
+web/public/models/*.glb binary

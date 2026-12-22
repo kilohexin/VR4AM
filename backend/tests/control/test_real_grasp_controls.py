@@ -18,7 +18,7 @@ from tests.robots.fake_lebai import FakeLebaiClient
 from tests.robots.test_finite_position_web import profile
 
 
-@pytest.mark.parametrize('case', ['full_sequence','outside_switch_area','unknown_movel','wrong_movel_branch',
+@pytest.mark.parametrize('case', ['ar60_positive','ar60_negative','full_sequence','outside_switch_area','unknown_movel','wrong_movel_branch',
                                   'refused_claw','claw_audit','slow_claw','cancel_pending_claw','stop_pending_claw',
                                   'exit_pending_claw','arm_still_moving','claw_encoder_step','websocket_pending_claw',
                                   'edge_tracking','grip_encoder_step','sweep_slow_reply','sweep_missing_reply',
@@ -32,6 +32,12 @@ async def test_real_grasp_controls_with_owned_sdk_and_unchanged_sweep(case, monk
     settings = replace(settings,teleop_ready_q=ready,
         startup_tcp_min_m=tuple(x-.12 for x in center),
         startup_tcp_max_m=tuple(x+.12 for x in center))
+    if case.startswith("ar60_"):
+        ready=(.37,.8,-1.6,.8,math.pi/2,0.)
+        center,_=model.forward(ready)
+        settings=replace(settings,teleop_ready_q=ready,
+            startup_tcp_min_m=tuple(x-.45 for x in center),startup_tcp_max_m=tuple(x+.45 for x in center),
+            control=replace(settings.control,max_joint_speed_radps=1.5,max_joint_acceleration_radps2=5.))
     if case=='edge_tracking':
         settings = replace(settings,startup_tcp_min_m=(*settings.startup_tcp_min_m[:2],center[2]-.012))
     if case=='outside_switch_area':
@@ -112,6 +118,7 @@ async def test_real_grasp_controls_with_owned_sdk_and_unchanged_sweep(case, monk
     adapter = RealFinitePositionAdapter(settings,client_factory=factory,position_model=model,
         authorize=window.check,allow_vr=True,arm_sweep=True,continuous_sweep=True,grasp_controls=True,
         clock=clock.now_ns,sleep=clock.sleep)
+    adapter.ar60_enabled=True
     control = RobotControl(backend=adapter,latest=LatestVRFrame(),clock=clock,recorder=NoopRecorder())
     input_seq = frame_seq = 0
     trigger = 0.
@@ -153,6 +160,48 @@ async def test_real_grasp_controls_with_owned_sdk_and_unchanged_sweep(case, monk
         assert control._position_status_message().grasp_pose=='side'
         p, q = model.forward(initial)
         assert (Rotation.from_quat(session.orientation_at('side',p)).inv()*Rotation.from_quat(q)).magnitude()<1e-7
+        if case.startswith('ar60_'):
+            from app.control.ar60_smooth import SmoothSweepSession as RealSweep60Session
+            assert type(session) is RealSweep60Session
+            events=[]
+            original=adapter._schedule_sdk_diagnostic
+            def monitor(event):
+                if event['kind']=='real_sweep_towardj_target':
+                    events.append(event)
+                original(event)
+            adapter._schedule_sdk_diagnostic=monitor
+            sign=1 if case=='ar60_positive' else -1
+            offer(relative_sweep=[0,0,0])
+            await control.tick()
+            for i in range(1,28):
+                offer(relative_sweep=[sign*min(i*.035,.58),0.,0.])
+                clock.advance_ms(20)
+                await asyncio.sleep(.020)
+            assert session.phase=='executing',session.reason
+            initial_count=len(native.write_calls)
+            offer('release')
+            await finish()
+            assert not control._fault and session.phase=='ready',session.reason
+            assert initial_count>=3 and initial_count==len(native.write_calls)==len(events)
+            assert all(x[0]=='towardj' and x[2:]==(5.,1.5,0.,0.) for x in native.write_calls)
+            assert all(e['lead_profile']=='ar60-spatial-smooth-v1' and e['commanded_distance_mm']<=60.00001 for e in events)
+            from scripts.audit_ar60 import audit
+            result = audit(events)
+            assert result['unconfirmed']==0 and result['near_60']>0
+            assert any(e['commanded_distance_mm']>59 and e['lead_kind']=='spatial' for e in events),events
+            assert all(y['plan_started_ns']-x['plan_started_ns']>=100_000_000 for x,y in zip(events,events[1:]))
+            assert all(0<=e['started_ns']-e['sample_ns']<100_000_000 for e in events)
+            assert all(sign*(x[1][0]-initial[0])>0 and session.workspaces['side'].contains_feedback(model.forward(x[1])[0]) for x in native.write_calls)
+            offer(relative_sweep=[0,0,0])
+            await control.tick()
+            for _ in range(6):
+                offer(relative_sweep=[0,0,0])
+                clock.advance_ms(20)
+                await asyncio.sleep(.020)
+            offer('release')
+            await finish()
+            assert session.phase=='ready' and initial_count==len(native.write_calls)
+            return
         if case in ('claw_single_snapshot','claw_preflight_not_idle','claw_snapshot_expires_while_recording'):
             reads = []
             monitored = adapter._read_snapshot

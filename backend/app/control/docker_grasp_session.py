@@ -732,6 +732,9 @@ class GraspTrackingSession:
         dot = sum((p-q)*(a-b) for p,q,a,b in zip(proposed, previous, intent, previous_intent, strict=True))
         return dot >= .8*distance*intent_distance
 
+    def sweep_aim(self, workspace, sample, goal, previous):
+        return goal
+
     async def follow(self, initial, start):
         a = self.adapter
         orientation = self.orientations[self.grasp_pose]
@@ -818,8 +821,9 @@ class GraspTrackingSession:
                     self.reason = "grasp_workspace_limit" if workspace.at_limit(goal_position) else None
                 if (fresh and now-last_dispatch >= SEND_PERIOD_NS
                         and current.seq > mailbox.last_seq):
-                    maximum = self.tracking_lead(workspace, goal_position, sample.actual_tcp.p)
-                    p = workspace.next_target(goal_position, sample.actual_tcp.p, maximum)
+                    aim = self.sweep_aim(workspace, sample, goal_position, target.p) if sweep and not wrist else goal_position
+                    maximum = self.tracking_lead(workspace, aim, sample.actual_tcp.p)
+                    p = workspace.next_target(aim, sample.actual_tcp.p, maximum)
                     if wrist or self._sweep_target_changed(p, target.p, goal_position, last_sent_intent,
                                                             allow_fine=allow_fine):
                         previous_dispatch = last_dispatch
@@ -827,7 +831,7 @@ class GraspTrackingSession:
                         if wrist:
                             command = self.wrist_command(workspace, sample)
                         else:
-                            command = self.next_command(workspace, goal_position, orientation, sample)
+                            command = self.next_command(workspace, aim, orientation, sample)
                         if command is None:
                             self.reason = "grasp_kinematic_limit"
                             if blocks is not None:
@@ -857,6 +861,11 @@ class GraspTrackingSession:
                                       plan_completed_ns=now, desired_p=goal_position)
                         if getattr(a,"position_real_grasp_controls",False):
                             timing["tool_spin"] = wrist
+                            if getattr(a,"ar60_enabled",False) and not wrist:
+                                timing.update(lead_profile=self.lead_profile, lead_limit_mm=1000*maximum,
+                                    commanded_distance_mm=1000*math.dist(sample.actual_tcp.p,goal.p),
+                                    brake_aim=aim if self.aim_kind=="brake" else None,
+                                    lead_kind=self.aim_kind)
                         if blocks is not None:
                             timing["blocks_after_previous_target"] = dict(blocks)
                             timing["target_delta_m"] = delta

@@ -141,6 +141,7 @@ class RealFinitePositionAdapter(_FinitePositionCore):
         self._web_authorize=authorize
         self._web_prepare_authorize=None
         self.sweep_prepare_entered=False
+        self.sweep_return_acknowledged=False
         self._sweep_return_consumed=False
         self._sweep_return_page_fault=None
         self._bound_return_anchor=None
@@ -290,6 +291,9 @@ class RealFinitePositionAdapter(_FinitePositionCore):
             and all(abs(v)<=BOUND_READY_REST_SPEED_RADPS for v in sample.actual_qd))
 
     async def _stop_verified(self, reason, diagnostics):
+        # A page poll can own the first SDK read after the stop RPC. Its
+        # excursion counts against recovery, never towards proof of rest.
+        self._sweep_page_excursion_m = 0. if self.position_real_continuous_sweep else None
         try:
             await super()._stop_verified(reason, diagnostics)
         finally:
@@ -300,6 +304,9 @@ class RealFinitePositionAdapter(_FinitePositionCore):
                     (tcp_box_excursion_m(row['actual_tcp']['p'], self.settings.startup_tcp_min_m,
                                          self.settings.startup_tcp_max_m)
                      for row in diagnostics['samples']), default=0.)
+                self.sweep_stop_box_excursion_m = max(self.sweep_stop_box_excursion_m,
+                                                      self._sweep_page_excursion_m)
+                self._sweep_page_excursion_m = None
 
     def sweep_prepare_idle_without_motion(self):
         # An unentered prepare task must recheck control authority before it can write.
@@ -405,6 +412,7 @@ class RealFinitePositionAdapter(_FinitePositionCore):
         if not callable(authorize) or self.position_busy or self._web_prepare_authorize is not None:
             raise BackendCommandError('arm_prepare_failed:return_authority_unavailable')
         self.sweep_prepare_entered=False
+        self.sweep_return_acknowledged=False
         self._sweep_return_page_fault=None
         self._bound_return_anchor=None
         self._web_prepare_authorize=authorize
@@ -446,6 +454,7 @@ class RealFinitePositionAdapter(_FinitePositionCore):
                 raise BackendCommandError(self._sweep_return_page_fault)
             if bound:self._bound_return_anchor=anchor
         finally:
+            self.sweep_return_acknowledged=False
             self._web_prepare_authorize=None
 
     async def _certify_current_sweep_return(self, authorize):
@@ -560,8 +569,13 @@ class RealFinitePositionAdapter(_FinitePositionCore):
             return motion_id
 
         try:
-            return await self._motion_calls.call('movej',send,.2,revoked=revoked,
+            result = await self._motion_calls.call('movej',send,.2,revoked=revoked,
                 entered=lambda:self.sweep_prepare_entered)
+            if self._operator_confirmed_sweep_return and getattr(self, 'ar60_enabled', False) is True:
+                # The original input lease must still hold through receipt.
+                require_current()
+                self.sweep_return_acknowledged = True
+            return result
         finally:
             if 'movej' in self._motion_calls.unknown_methods:
                 self._latched_fault='stop_unverified'
@@ -760,7 +774,20 @@ class RealFinitePositionAdapter(_FinitePositionCore):
             return await super()._read_snapshot_fields(client,latencies,deadline_ns,**kwargs)
         # Stop still checks connectivity first and reads the retained task
         # independently. The six fields use the same deadline as before.
-        return await self._web_parallel_snapshot_fields(client,latencies,deadline_ns,**kwargs)
+        fields=await self._web_parallel_snapshot_fields(client,latencies,deadline_ns,**kwargs)
+        if (kwargs['read_purpose'] in ('state','stop_completion')
+                and getattr(self,'_sweep_page_excursion_m',None) is not None):
+            from app.control.real_arm_sweep import tcp_box_excursion_m
+            from app.robots.lebai_codec import pose_from_lebai
+            # Still under the SDK lock. An invalid pose must not permit rearm.
+            try:
+                point=pose_from_lebai(fields['values'][2]['actual_tcp_pose']).p
+                excursion=tcp_box_excursion_m(point,self.settings.startup_tcp_min_m,self.settings.startup_tcp_max_m)
+            except (KeyError,TypeError,ValueError,BackendCommandError):
+                self._sweep_page_excursion_m=math.inf
+                raise
+            self._sweep_page_excursion_m=max(self._sweep_page_excursion_m,excursion)
+        return fields
 
     async def _web_parallel_snapshot_fields(self,client,latencies,deadline_ns,*,check_motion_generation=True,**kwargs):
         owner=self._snapshot_calls;generation=self._pump.generation

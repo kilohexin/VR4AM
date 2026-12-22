@@ -43,6 +43,9 @@ GRIPPER_PERIOD_NS = 100_000_000
 GRIPPER_MIN_DELTA = 0.02
 GRIPPER_ACTIVATION_DELTA = 0.1
 VR_FRAME_STALE_MS = 100.0
+# Only supervision of an already acknowledged, fixed AR60 joint return.
+# Never authorizes a new target, a retry or a Grip handoff.
+AR60_RETURN_MONITOR_NS = 200_000_000
 TARGET_SAMPLE_PERIOD_NS = 100_000_000
 RECOVERABLE_FAULTS = frozenset(
     {
@@ -106,6 +109,7 @@ class LatestVRFrame:
         self._value: ReceivedFrame | None = None
         self._retired_sessions: set[str] = set()
         self._grip_release_count = 0
+        self.return_interruptions = 0
 
     def publish(self, frame: VRFrame, received_ns: int) -> None:
         if self._value is not None:
@@ -119,6 +123,13 @@ class LatestVRFrame:
                 if frame.session_id in self._retired_sessions:
                     return
                 self._retired_sessions.add(current.session_id)
+        # A second packet before the next poll must not hide a lost track,
+        # a full supervision outage or a changed owner.
+        if (not frame.tracking_valid or frame.visibility != 'visible'
+                or (self._value is not None and (
+                    frame.session_id != self._value.frame.session_id
+                    or not 0 <= received_ns - self._value.received_ns < AR60_RETURN_MONITOR_NS))):
+            self.return_interruptions += 1
         self._value = ReceivedFrame(frame, received_ns)
 
     @property
@@ -174,6 +185,8 @@ class RobotControl:
         self._preparation_unlock = None
         self.prepare_options = prepare_options or HomeOptions(.05,60.,.001,.02,.3)
         self._preparation_episode: RecoveryEpisode | None = None
+        self._return_frame_epoch: int | None = None
+        self._acknowledged_return: RecoveryEpisode | None = None
         self._explicit_gripper_current: Callable[[], bool] | None = None
         self.mapper = mapper if mapper is not None else CoordinateMapper()
         self.limiter = limiter if limiter is not None else SafetyLimiter()
@@ -471,6 +484,11 @@ class RobotControl:
 
     def _preparation_is_current(self, episode: RecoveryEpisode) -> bool:
         received = self.latest.snapshot()
+        monitoring = self._preparation_episode is episode and self._return_frame_epoch is not None
+        if monitoring and self.latest.return_interruptions != self._return_frame_epoch:
+            return False
+        max_age_ns = (AR60_RETURN_MONITOR_NS if monitoring and self._acknowledged_return is episode
+                      else VR_FRAME_STALE_MS * 1_000_000)
         return (
             not self._recovery_episode_changed(episode)
             and self.machine.mode is TeleopMode.READY
@@ -480,7 +498,7 @@ class RobotControl:
             and not self._target_lifecycle_failed
             and self.latest.grip_release_count == self._observed_grip_release_count
             and received is not None
-            and 0 <= self.clock.now_ns() - received.received_ns < VR_FRAME_STALE_MS * 1_000_000
+            and 0 <= self.clock.now_ns() - received.received_ns < max_age_ns
             and received.frame.tracking_valid and received.frame.visibility == 'visible'
             and not received.frame.right.grip
         )
@@ -498,6 +516,9 @@ class RobotControl:
             'move_entered': self.backend.sweep_prepare_entered,
             'generation_changed': self._control_generation != episode.control_generation,
             'frame_age_ms': None if received is None else (now_ns - received.received_ns) / 1_000_000,
+            'return_monitoring': self._acknowledged_return is episode,
+            'return_frame_break': (self._return_frame_epoch is not None
+                                   and self.latest.return_interruptions != self._return_frame_epoch),
             'frame_seq': None if frame is None else frame.seq,
             'same_frame_session': None if frame is None else frame.session_id == episode.session_id,
             'tracking_valid': None if frame is None else frame.tracking_valid,
@@ -520,9 +541,25 @@ class RobotControl:
                 self._preparation_episode = episode
                 self._recovery_phase = 'stabilizing'
 
+                if getattr(self.backend, 'ar60_enabled', False) is True:
+                    self._return_frame_epoch = self.latest.return_interruptions
+                authority_rejection_logged = False
+
                 def ensure_sweep_current() -> None:
-                    if (not self._preparation_is_current(episode) or episode.session_id is None
-                            or not episode.session_id.startswith('quest-')):
+                    nonlocal authority_rejection_logged
+                    if (self._return_frame_epoch is not None and self._preparation_episode is episode
+                            and getattr(self.backend, 'sweep_return_acknowledged', False) is True):
+                        self._acknowledged_return = episode
+                    if (self._preparation_episode is not episode or not self._preparation_is_current(episode)
+                            or episode.session_id is None or not episode.session_id.startswith('quest-')):
+                        # The move poll can revoke before tick sees the expired
+                        # frame. Capture the initial check before stop changes ownership.
+                        if (not authority_rejection_logged and self._preparation_episode is episode
+                                and self._control_generation == episode.control_generation
+                                and not self._disarm_in_progress
+                                and getattr(self.backend, 'ar60_enabled', False) is True):
+                            authority_rejection_logged = True
+                            self._record_sweep_prepare_revocation(episode, 'preparation_authority_check')
                         raise RuntimeError('arm_prepare_requires_fresh_headset')
 
                 sweep_return_requested = getattr(self.backend,'sweep_prepare_enabled',False) is True
@@ -533,6 +570,17 @@ class RobotControl:
                         self._recovery_phase = phase
 
                     await self.backend.prepare(self.prepare_options,on_sweep_phase,authorize=ensure_sweep_current)
+                    if self._acknowledged_return is episode:
+                        # The motion is settled. Wait only for the remaining lease
+                        # to see a fresh released hand before the ordinary preflight.
+                        async with asyncio.timeout(AR60_RETURN_MONITOR_NS / 1e9):
+                            while True:
+                                ensure_sweep_current()
+                                sample = self.latest.snapshot()
+                                if self.clock.now_ns() - sample.received_ns < VR_FRAME_STALE_MS * 1_000_000:
+                                    break
+                                await asyncio.sleep(.005)
+                        self._acknowledged_return = None
                     ensure_sweep_current()
                 await self._arm_without_prepare(ensure_prepared=ensure_sweep_current)
                 self._install_position_session()
@@ -610,6 +658,8 @@ class RobotControl:
                 raise
             raise RuntimeError('arm_prepare_failed') from error
         finally:
+            self._acknowledged_return = None
+            self._return_frame_epoch = None
             self._preparation_episode = None
             self._recovery_phase = None
 
@@ -1039,8 +1089,8 @@ class RobotControl:
             return
         episode = self._preparation_episode
         if episode is not None and not self._preparation_is_current(episode):
-            # Recovery normally suppresses control ticks. Preparation still
-            # needs the original 100-ms input lease and immediate stop revoke.
+            # Recovery normally suppresses control ticks. Only a known AR60
+            # return gets the bounded monitoring window. B still revokes immediately.
             # Another stop may have already changed the generation. Record
             # this observation without attributing that stop to the watchdog.
             self._record_sweep_prepare_revocation(episode, 'preparation_guard_observed')
@@ -1112,30 +1162,43 @@ class RobotControl:
                         self._latch_recording_fault()
                     return
                 if fault:
-                    await self._require_preparation_after_boundary_stop()
+                    await self._require_preparation_after_verified_stop()
                     return
             try:
                 self._install_position_session()
                 self.finite_position_session.inherit_grasp_after_verified_stop(session, boundary=boundary)
                 self.finite_position_session.require_gap_release(session.headset_session,
                     reason='grasp_workspace_limit' if boundary else 'position_input_expired')
-            except (ValueError, RuntimeError):
+            except (ValueError, RuntimeError) as error:
+                allowed = {'grasp_recovery_motion_unverified', 'grasp_recovery_sample_stale',
+                           'grasp_recovery_geometry_unverified', 'grasp_recovery_pose_unverified',
+                           'grasp_workspace', 'position_sweep_model_feedback_mismatch'}
+                reason = str(error) if str(error) in allowed else 'position_binding_unavailable'
+                try_record_event_nowait(self.recorder, {
+                    'kind': 'sweep_recovery_rejected', 'reason': reason,
+                    'after_confirmed_stop': True, 'boundary': boundary,
+                }, self.clock.now_ns())
                 if boundary:
-                    await self._require_preparation_after_boundary_stop()
+                    await self._require_preparation_after_verified_stop()
+                elif (getattr(self.backend, 'ar60_enabled', False) is True
+                      and reason == 'grasp_recovery_sample_stale'):
+                    # No authority to continue on an old sample. The operator
+                    # must explicitly unlock and prepare with fresh feedback.
+                    await self._require_preparation_after_verified_stop(reason=reason)
                 else:
                     self.finite_position_session = None
-                    self._latch_backend_fault('position_binding_unavailable')
+                    self._latch_backend_fault(reason)
         finally:
             self._grip_stop_in_progress = False
 
-    async def _require_preparation_after_boundary_stop(self) -> None:
+    async def _require_preparation_after_verified_stop(self, *, reason='grasp_workspace_limit') -> None:
         # The verified stop ended without a valid Grip start. Reuse the
         # operator-confirmed preparation flow and the existing connection.
         self.finite_position_session = None
         previous_mode = self.machine.mode.value
         self.machine.disarm()
         if not await self._record_critical('state_transition', {
-                'from': previous_mode, 'to': 'DISARMED', 'reason': 'grasp_workspace_limit'}):
+                'from': previous_mode, 'to': 'DISARMED', 'reason': reason}):
             self._latch_recording_fault()
 
     async def _consume_grip_release(self) -> bool:
@@ -1787,6 +1850,9 @@ class RobotControl:
             from app.control.real_arm_sweep import RealArmSweepSession, RealTowardJSweepSession
             session_type=(RealTowardJSweepSession if self.backend.position_real_continuous_sweep
                 else RealArmSweepSession)
+            if getattr(self.backend,'ar60_enabled',False) is True:
+                from app.control.ar60_smooth import SmoothSweepSession
+                session_type=SmoothSweepSession
             options['heartbeat']=self.latest.snapshot
         self.finite_position_session=session_type(self.backend,binding,clock=self.clock.now_ns,
             recorder=self.recorder,authorize=authorized,**options)

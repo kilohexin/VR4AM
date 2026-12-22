@@ -491,10 +491,18 @@ class RealTowardJSweepSession(GraspTrackingSession):
         if not self.adapter.position_real_grasp_controls and not boundary:
             return
         sample = self.adapter._snapshot
-        quiet = self.start_is_quiet if boundary else self.quiet
-        if (sample is None or not quiet(sample) or sample.estop is not None
-                or not 0<=self.clock()-sample.captured_ns<INPUT_NS):
-            raise ValueError('grasp_recovery_pose_unverified')
+        # Called only after the stop transaction has confirmed rest. An AR60
+        # heartbeat gap must meet the same entry check as a fresh Grip, even
+        # when the controller reports one residual encoder tick at rest.
+        gap = not boundary and getattr(self.adapter, 'ar60_enabled', False) is True
+        quiet = self.start_is_quiet if boundary or gap else self.quiet
+        if sample is None or not quiet(sample) or sample.estop is not None:
+            raise ValueError('grasp_recovery_motion_unverified')
+        if gap and (self.adapter._motion_boundary_fault(sample)
+                    or not self.adapter._joints_inside_limits(sample.target_q)):
+            raise ValueError('grasp_recovery_geometry_unverified')
+        if not 0 <= self.clock()-sample.captured_ns < INPUT_NS:
+            raise ValueError('grasp_recovery_sample_stale')
         self.grasp_pose = previous.grasp_pose
         self.tool_roll = previous.tool_roll
         point, orientation = sample.actual_tcp.p, sample.actual_tcp.q
@@ -503,7 +511,7 @@ class RealTowardJSweepSession(GraspTrackingSession):
                 or angle(orientation,self.orientation_at(self.grasp_pose,point,roll=roll))>ARRIVAL_RAD):
             raise ValueError('grasp_recovery_pose_unverified')
         self.tool_roll = roll
-        if boundary:
+        if boundary or gap:
             self._check_sweep_geometry(sample)
 
     def offer(self, intent):

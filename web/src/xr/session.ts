@@ -347,10 +347,10 @@ export class XRSessionController {
       const revoke = context.lastSample.trackingValid || context.clawReleasedSeen;
       if (revoke) this.signalSafety(context);
       else this.options.host.updateXRPresentation(invalidPresentationSample(), nowMs);
-      this.options.host.renderXR(nowMs);
       if (revoke || nowMs-context.lastFrameMs>=FRAME_INTERVAL_MS) {
         this.emitFrame(context, nowMs, invalidControllerSample(), 'visible', revoke, null, null);
       }
+      this.options.host.renderXR(nowMs);
       return;
     }
     const left=pair.left;
@@ -364,6 +364,9 @@ export class XRSessionController {
     if(this.options.usesAlignedWorkspace?.()&&context.workspaceYaw==null&&head){
       context.workspaceYaw=graspSceneYaw(head.q);
     }
+    // Hand fresh AR input to the transport before either preview render.
+    // Never synthesize a heartbeat when WebXR has not produced a frame.
+    if (context.ar) this.dispatchSample(context, nowMs, pair.right, headQ, head);
     this.options.host.updateXRPresentation({
       left: pair.left,
       right: pair.right,
@@ -373,7 +376,11 @@ export class XRSessionController {
       ...(context.workspaceYaw==null?{}:{workspaceYaw:context.workspaceYaw}),
     }, nowMs);
     this.options.host.renderXR(nowMs);
-    const sample = pair.right;
+    if (!context.ar) this.dispatchSample(context, nowMs, pair.right, headQ, head);
+  }
+
+  private dispatchSample(context: SessionContext, nowMs: number, sample: ControllerSample,
+                         headQ: Quat | null, head: Pose | null): void {
     if (!sample.trackingValid && context.lastSample.trackingValid) {
       this.options.onDisarm();
       this.options.onLockReset();

@@ -266,9 +266,13 @@ def test_rejected_release_does_not_clear_the_shared_hold():
 @pytest.mark.parametrize('changing,gap,return_to_ready', [
     (False, None, False), (True, None, False), (True, 'short', False),
     (True, 'unknown_stop', False), (True, None, True),
+    (True, 'field_stop_repeat', False),
+    (True, 'field_stop_frame', False), (True, 'field_stop_moving', False),
+    (True, 'field_stop_stale', False), (True, 'field_stop_binding', False),
+    (True, 'field_stop_target', False),
     (True, 'edge_recover', False), (True, 'edge_fault', False),
     (True, 'edge_unknown', False), (True, 'edge_rest_outside', False), (True, 'edge_rest_hard', False),
-    (True, 'edge_braking_hard', False), (True, 'edge_combined_rate', False), (True, 'edge_rest_target', False),
+    (True, 'edge_braking_hard', False), (True, 'edge_braking_page', False), (True, 'edge_combined_rate', False), (True, 'edge_rest_target', False),
     (True, None, 'start_changed'), (True, None, 'tracking_lost'), (True, None, 'unknown_receipt'),
     (True, None, 'late_receipt'), (True, None, 'watchdog_revoked_before_entry'),
     (True, None, 'prepare_revoked_before_entry'),
@@ -283,6 +287,12 @@ def test_rejected_release_does_not_clear_the_shared_hold():
     (False, None, 'operator_outside'), (False, None, 'operator_ready'),
     (False, None, 'operator_stop'), (False, None, 'operator_stop_late_settle'),
     (False, None, 'operator_watchdog_running_read_timeout'),
+    (False, None, 'field_return_poll'), (False, None, 'field_return_111'), (False, None, 'field_return_117'),
+    (False, None, 'field_return_132'), (False, None, 'field_return_199'),
+    (False, None, 'field_return_200'), (False, None, 'field_return_poll_timeout'),
+    (False, None, 'field_return_blind'), (False, None, 'field_return_lost'),
+    (False, None, 'field_return_B'), (False, None, 'field_return_before'),
+    (False, None, 'field_return_handoff'), (False, None, 'field_return_receipt'),
 ])
 async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_grip(changing, gap, return_to_ready, monkeypatch):
     from dataclasses import asdict, replace
@@ -307,9 +317,17 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
     from_current = return_to_ready in ('current_return', 'current_ready', 'current_outside', 'current_start_changed')
     late_stop_settle = return_to_ready == 'operator_stop_late_settle'
     replay = return_to_ready == 'operator_watchdog_running_read_timeout'
-    operator_stop = return_to_ready == 'operator_stop' or late_stop_settle or replay
+    field_gap_ms = {
+        'field_return_poll': 110.9593, 'field_return_111': 110.9593, 'field_return_117': 116.9685,
+        'field_return_132': 131.8653, 'field_return_199': 199., 'field_return_200': 200.,
+        'field_return_poll_timeout': 201., 'field_return_blind': 205., 'field_return_lost': 111.,
+        'field_return_B': 115., 'field_return_before': 112., 'field_return_handoff': 117.,
+    }.get(return_to_ready)
+    can_bridge = return_to_ready in ('field_return_poll', 'field_return_111', 'field_return_117',
+                                    'field_return_132', 'field_return_199', 'field_return_handoff')
+    operator_stop = return_to_ready == 'operator_stop' or late_stop_settle or replay or field_gap_ms is not None
     running_status_entered = asyncio.Event()
-    operator_return = return_to_ready in ('operator_outside', 'operator_ready') or operator_stop
+    operator_return = return_to_ready in ('operator_outside', 'operator_ready', 'field_return_receipt') or operator_stop
     independent = from_current or return_to_ready in ('bound_independent_progress','bound_ready_before_return',
                                       'bound_rearm','bound_rearm_away')
     start_q = (.08 if bound_return else .006, *q[1:]) if return_to_ready else q
@@ -325,6 +343,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
     if changing:
         settings = replace(settings, control=replace(settings.control,
             max_joint_speed_radps=3.14, max_joint_acceleration_radps2=9.42))
+    gap_replay = bool(gap and gap.startswith("field_stop_"))
     if bound_return:
         from app.control.real_arm_sweep import bind_ready_return_path, check_ready_return_paths
 
@@ -333,6 +352,10 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                 check_ready_return_paths(settings, model, (start_q,))
 
     class Sdk(PositionClient):
+        async def movel(self,*args):
+            raise AssertionError('unexpected posture change on prepare')
+        async def set_claw(self,*args):
+            raise AssertionError('unexpected claw change on prepare')
         def __init__(self):
             super().__init__(clock)
             self.model = model
@@ -407,6 +430,8 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                 await control.prepare()
             await super().movej(target, acceleration, speed, duration, blend)
             self.ready_move_start_ns = clock.now_ns()
+            if return_to_ready == 'field_return_receipt':
+                clock.advance_ms(115.)
             if return_to_ready == 'late_receipt':
                 try:
                     await allow_late_receipt.wait()
@@ -415,7 +440,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             return 0 if return_to_ready == 'unknown_receipt' else len(self.write_calls)
 
         async def get_velocity_factor(self):
-            if return_to_ready in ('watchdog_revoked_before_entry','prepare_revoked_before_entry'):
+            if return_to_ready in ('watchdog_revoked_before_entry','prepare_revoked_before_entry','field_return_before'):
                 factor_read_started.set()
                 await release_factor_read.wait()
             return 100
@@ -449,7 +474,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                     feedback['target_tcp_pose'] = dict(feedback['target_tcp_pose'], z=upper+.00722)
                     if gap == 'edge_combined_rate':
                         feedback['actual_joint_speed'] = [10.,0.,0.,0.,0.,0.]
-                elif gap == 'edge_braking_hard':
+                elif gap in ('edge_braking_hard','edge_braking_page'):
                     self.edge_rest_excursion_m = None
             if self.edge_rest_target:
                 feedback['target_tcp_pose'] = dict(feedback['target_tcp_pose'],
@@ -473,7 +498,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                 clock.advance_ms(454.)
                 self.running_motion = retained_motion
             if self.edge_excursion_m is not None:
-                if gap in ('edge_rest_outside', 'edge_rest_hard', 'edge_braking_hard'):
+                if gap in ('edge_rest_outside', 'edge_rest_hard', 'edge_braking_hard','edge_braking_page'):
                     self.edge_rest_excursion_m = .0018317 if gap == 'edge_rest_outside' else .005
                 self.edge_rest_target = gap == 'edge_rest_target'
                 self.edge_excursion_m = None
@@ -507,7 +532,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
     route = bind_ready_return_path(settings,model,approved_start,independent_progress=independent) if bound_return else None
     window = WebWindow(lambda:sleep(.011) if changing else None, arm_sweep=True, continuous_sweep=True,
                       prepare_return_path=route,
-                      operator_confirmed_return=operator_return,
+                      operator_confirmed_return=operator_return, grasp_controls=operator_return or gap_replay,
                       **({'prepare_current_target': q} if from_current or operator_return else
                          {'prepare_return': (approved_start, q)} if return_to_ready else {}))
     if operator_stop:
@@ -548,7 +573,8 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
 
     adapter = RealFinitePositionAdapter(settings, client_factory=factory, position_model=model,
         authorize=window.check, allow_vr=True, arm_sweep=True, continuous_sweep=True,
-        clock=clock.now_ns, sleep=sleep_with_frames, event_callback=record)
+        clock=clock.now_ns, sleep=sleep_with_frames, event_callback=record, grasp_controls=operator_return or gap_replay)
+    adapter.ar60_enabled = operator_return or gap_replay
     control = RobotControl(backend=adapter, latest=LatestVRFrame(), clock=clock, recorder=Recorder(),
         prepare_on_arm=True, explicit_preparation=True)
     original_prepare = adapter.prepare
@@ -569,7 +595,10 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
         def record_phase(phase):
             phases.append(phase)
             on_phase(phase)
-        return await original_prepare(options, record_phase, **kwargs)
+        await original_prepare(options, record_phase, **kwargs)
+        if return_to_ready == 'field_return_handoff':
+            clock.advance_ms(117.)
+            asyncio.get_running_loop().call_later(.015, heartbeat)
 
     adapter.prepare = track_prepare
     frame_seq = seq = 0
@@ -611,11 +640,11 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
         elif return_to_ready == 'current_ready':
             client.idle_q = q
         heartbeat()
-        if return_to_ready in ('watchdog_revoked_before_entry','prepare_revoked_before_entry'):
+        if return_to_ready in ('watchdog_revoked_before_entry','prepare_revoked_before_entry','field_return_before'):
             async with asyncio.timeout(1.):
                 pending = asyncio.create_task(control.prepare())
                 await factor_read_started.wait()
-                clock.advance_ms(260.)
+                clock.advance_ms(field_gap_ms or 260.)
                 if return_to_ready == 'watchdog_revoked_before_entry':
                     await control.tick()
                 release_factor_read.set()
@@ -624,7 +653,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                 await control.tick()
             assert not client.write_calls and control.mode is TeleopMode.DISARMED
             return
-        if return_to_ready in ('start_changed','tracking_lost','unknown_receipt','late_receipt',
+        if return_to_ready in ('start_changed','tracking_lost','unknown_receipt','late_receipt','field_return_receipt',
                                'bound_start_changed','bound_deviation','bound_page_deviation','bound_post_settle_drift'):
             with pytest.raises(RuntimeError,match='arm_prepare_failed'):
                 await control.prepare()
@@ -659,7 +688,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                                    for event in (return_poll_started, running_status_entered)}
                         try:
                             await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
-                            clock.advance_ms(101.)
+                            clock.advance_ms(201.)
                             await control.tick()
                         finally:
                             for task in watched:
@@ -667,11 +696,39 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                             await asyncio.gather(*watched, return_exceptions=True)
                     else:
                         await return_poll_started.wait()
-                        await control.disarm()
+                        if field_gap_ms is not None:
+                            if return_to_ready != 'field_return_handoff':
+                                clock.advance_ms(field_gap_ms)
+                            if return_to_ready == 'field_return_blind':
+                                heartbeat()  # a late frame cannot hide a full outage
+                            if return_to_ready == 'field_return_lost':
+                                previous = control.latest.snapshot().frame
+                                frame_seq += 1
+                                control.latest.publish(previous.model_copy(update={
+                                    'seq':frame_seq, 'tracking_valid':False}), clock.now_ns())
+                                heartbeat()  # transient loss also revokes the return
+                            if return_to_ready == 'field_return_B':
+                                await control.disarm()
+                            elif return_to_ready not in ('field_return_poll','field_return_poll_timeout'):
+                                await control.tick()
+                            if return_to_ready == 'field_return_199':
+                                heartbeat()  # deliver at 199 ms, before the next 20 ms poll
+                        else:
+                            await control.disarm()
                 finally:
                     release_return_poll.set()
-                    with pytest.raises(RuntimeError, match='arm_prepare'):
+                    if can_bridge:
                         await preparation_task
+                    else:
+                        with pytest.raises(RuntimeError, match='arm_prepare'):
+                            await preparation_task
+            if can_bridge:
+                assert control.mode is TeleopMode.ARMED
+                assert not revocations and not control._fault and not adapter._latched_fault
+                assert [c[0] for c in client.write_calls] == ['movej']
+                assert control.finite_position_session.phase == 'ready'
+                assert clock.now_ns()-control.latest.snapshot().received_ns < 100_000_000
+                return
             assert control.mode is TeleopMode.DISARMED
             assert control.finite_position_session is None
             assert adapter._latched_fault is None
@@ -687,7 +744,15 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                 assert not revocations[-1]['generation_changed']
                 assert revocations[-1]['frame_age_ms'] >= 100.
                 return
-            assert revocations[-1]['source'] == 'disarm_request'
+            if field_gap_ms is not None:
+                expected = {'field_return_poll_timeout':'preparation_authority_check',
+                            'field_return_B':'disarm_request'}.get(return_to_ready,'preparation_guard_observed')
+                assert revocations[0]['source'] == expected
+                if return_to_ready not in ('field_return_lost','field_return_blind'):
+                    assert revocations[0]['frame_age_ms'] == pytest.approx(field_gap_ms, abs=.001)
+                assert adapter._stop_transaction.confirmed
+            else:
+                assert revocations[-1]['source'] == 'disarm_request'
             if late_stop_settle:
                 assert clock.now_ns()-client.stop_reply_ns>500_000_000
                 client.stop_reply_ns = None
@@ -704,6 +769,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             assert window.native_entries['movej'] == 1
             await control.prepare()
             assert window.native_entries['movej'] == 2
+            assert control.finite_position_session.lead_profile == 'ar60-spatial-smooth-v1'
             assert control.mode is TeleopMode.ARMED
             return
         preparing_since = clock.now_ns()
@@ -711,6 +777,7 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
         session = control.finite_position_session
         assert type(session).follow is GraspTrackingSession.follow
         if operator_return:
+            assert session.lead_profile == "ar60-spatial-smooth-v1"
             assert control.mode is TeleopMode.ARMED
             assert [call[0] for call in client.write_calls] == (
                 [] if return_to_ready == 'operator_ready' else ['movej'])
@@ -794,6 +861,18 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             generation = control.control_generation
             assert client.running_motion and client.running_motion in session.owned
             count = window.native_entries['towardj']
+            if gap=='edge_braking_page':
+                read=adapter._read_snapshot
+                async def first_page_read(**kw):
+                    if kw.get('read_purpose')=='stop_verification' and client.edge_rest_excursion_m:
+                        # The first page read consumes the one-shot 5 mm excursion.
+                        # A concurrent observer can get it before this hook acquires
+                        # the SDK lock. Check the retained maximum, not which reader won.
+                        await read(read_purpose='state')
+                        await read(read_purpose='state')
+                        assert adapter._sweep_page_excursion_m == pytest.approx(.005)
+                    return await read(**kw)
+                adapter._read_snapshot=first_page_read
             client.edge_excursion_m = .005 if gap == 'edge_fault' else .0018317
             async with asyncio.timeout(2):
                 while session.busy:
@@ -802,8 +881,10 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             await control.tick()
             assert window.native_entries['stop_move'] == 1
             assert window.native_entries['towardj'] == count
-            if gap in ('edge_fault', 'edge_rest_hard', 'edge_braking_hard'):
+            if gap in ('edge_fault', 'edge_rest_hard', 'edge_braking_hard','edge_braking_page'):
                 assert control._fault == 'position_tcp_outside_startup_envelope'
+                if gap == 'edge_braking_page':
+                    assert adapter.sweep_stop_box_excursion_m == pytest.approx(.005)
                 return
             if gap == 'edge_combined_rate':
                 assert control._fault == 'position_reported_rate_limit'
@@ -855,6 +936,24 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                 await asyncio.sleep(.005)
             count = window.native_entries['towardj']
             assert client.target_times[-1] - last_input < 100_000_000
+            if gap_replay:
+                # Feed the recorded stop sample only after the real stop verification path.
+                original_stop = control._stop_backend
+                async def confirmed_frame(reason):
+                    ok = await original_stop(reason)
+                    assert ok and adapter._stop_transaction.confirmed
+                    speed = .021 if gap == 'field_stop_moving' else -.009587379924285258
+                    adapter._snapshot = replace(adapter._snapshot,
+                        actual_qd=(0.,speed,0.,0.,0.,0.),
+                        target_qd=((0.,.021,0.,0.,0.,0.) if gap == 'field_stop_target' else (0.,)*6),
+                        motion_state="FINISHED", running_motion=None,
+                        captured_ns=clock.now_ns()-(101_000_000 if gap == 'field_stop_stale' else 8_000_000))
+                    if gap == 'field_stop_binding':
+                        def unavailable(*args):
+                            raise ValueError('position_binding_unavailable')
+                        monkeypatch.setattr(adapter,'bind_position_generation',unavailable)
+                    return ok
+                control._stop_backend = confirmed_frame
             if gap == 'short':
                 recovering = asyncio.create_task(control.tick())
                 try:
@@ -872,6 +971,20 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
                     await recovering
             else:
                 await control.tick()
+            if gap_replay:
+                control._stop_backend = original_stop
+                assert window.native_entries['towardj'] == count
+                if gap == 'field_stop_binding':
+                    assert control._fault == 'position_binding_unavailable'
+                    return
+                if gap == 'field_stop_stale':
+                    assert control._fault is None and control.mode == TeleopMode.DISARMED
+                    assert control.finite_position_session is None
+                    return
+                if gap in ('field_stop_moving','field_stop_target'):
+                    assert control._fault == 'grasp_recovery_motion_unverified'
+                    assert control.finite_position_session is None
+                    return
             if gap == 'unknown_stop':
                 assert control._fault == 'stop_unverified'
                 assert control.finite_position_session is session
@@ -913,6 +1026,42 @@ async def test_guarded_real_sweep_runs_the_shared_follower_with_one_continuous_g
             await asyncio.sleep(0)
             assert {event['generation'] for event in diagnostics[count:]}=={control.control_generation}
             session = replacement
+            if gap == 'field_stop_repeat':
+                # A fresh heartbeat can coexist with stale intent. Exercise both that
+                # case and a missing headset frame without recreating the owner.
+                for index, delay_ms in enumerate((164, 112)):
+                    generation = control.control_generation
+                    last = session.gate.latest.received_ns
+                    clock.advance_ms(delay_ms - (clock.now_ns() - last)/1e6)
+                    if index == 0:
+                        heartbeat()
+                    async with asyncio.timeout(1):
+                        while session.busy:
+                            await asyncio.sleep(.005)
+                    count = window.native_entries['towardj']
+                    control._stop_backend = confirmed_frame
+                    try:
+                        await control.tick()
+                    finally:
+                        control._stop_backend = original_stop
+                    assert control._fault is None
+                    assert window.native_entries['stop_move'] == index + 2
+                    assert control.control_generation != generation
+                    session = control.finite_position_session
+                    assert session.phase == 'hold' and session.reason == 'position_input_expired'
+                    with pytest.raises(ValueError, match='requires_release'):
+                        offer((0.,0.,0.))
+                    assert window.native_entries['towardj'] == count
+                    offer()
+                    offer((0.,0.,0.))
+                    await control.tick()
+                    sign = -1 if index == 0 else 1
+                    for _ in range(13):
+                        offer((sign*.005,0.,sign*.003))
+                        await asyncio.sleep(.016)
+                        clock.advance_ms(16)
+                    assert window.native_entries['towardj'] > count
+                    assert {d['generation'] for d in diagnostics[count:]} == {control.control_generation}
         offer()
         count = window.native_entries['towardj']
         async with asyncio.timeout(2):

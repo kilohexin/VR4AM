@@ -8,6 +8,7 @@
     "docker:vr": "vite --config vite.docker.config.ts",
     "docker:pose-test": "vite --config vite.docker-pose-test.config.ts",
     "test:docker-xr": "node scripts/checkDockerXR.mjs",
+    "build:teleop": "tsc --noEmit && vite build --config vite.teleop.config.ts --configLoader runner",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run"
   },

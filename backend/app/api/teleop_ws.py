@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from app.control.robot_control import LatestVRFrame, RobotControl
 from app.api.operator_jobs import OperatorJobs
+from app.recording.base import try_record_event_nowait
 from app.diagnostics.session_trace import SessionTrace
 from app.diagnostics.store import DiagnosticsStore
 from app.rehearsal.report import HARDWARE_PENDING, RehearsalReportStore
@@ -366,6 +367,28 @@ async def _receive_messages(
             await jobs.close()
 
 
+def _publish_headset_frame(control: RobotControl, latest: LatestVRFrame,
+                           frame: VRFrame, now_ns: int) -> None:
+    previous = latest.snapshot()
+    latest.publish(frame, now_ns)
+    # Log from receive, before the newest-only control loop coalesces frames.
+    # Compare intervals, not timestamps from unrelated client and host clocks.
+    if (previous is None or now_ns - previous.received_ns < 80_000_000
+            or getattr(control.backend, 'ar60_enabled', False) is not True
+            or previous.frame.session_id != frame.session_id
+            or previous.frame.seq >= frame.seq or latest.snapshot().frame is not frame):
+        return
+    arrival = (now_ns - previous.received_ns) / 1_000_000
+    client = frame.client_mono_ms - previous.frame.client_mono_ms
+    try_record_event_nowait(control.recorder, {
+        'kind': 'sweep_headset_arrival_gap', 'previous_seq': previous.frame.seq,
+        'sequence': frame.seq, 'arrival_gap_ms': arrival, 'client_gap_ms': client,
+        'delivery_excess_ms': arrival - client if client >= 0 else None,
+        'visible': frame.visibility == 'visible', 'tracking_valid': frame.tracking_valid,
+        'transport_grip': frame.right.grip,
+    }, now_ns)
+
+
 async def _receive_operator_messages(
     websocket: WebSocket,
     control: RobotControl,
@@ -405,7 +428,7 @@ async def _receive_operator_messages(
                     and not getattr(control.backend,'position_vr_enabled',False)):
                 await _protocol_error(websocket,send_lock)
                 return
-            app.state.latest.publish(message, control.clock.now_ns())
+            _publish_headset_frame(control, app.state.latest, message, control.clock.now_ns())
             start_sender.set()
             continue
 

@@ -332,6 +332,10 @@ def create_app(
             docker_simulation=docker_simulation,
             docker_test_container=docker_test_container,
         )
+        if getattr(app.state,'ar60_enabled',False) is True:
+            if not (real_finite_position and real_position_continuous_sweep and real_position_grasp_controls):
+                raise ValueError('ar60_scope')
+            backend.ar60_enabled=True
         latest = LatestVRFrame()
         if docker_simulation:
             from app.digital_twin.docker_runtime import DockerClock

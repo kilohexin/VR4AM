@@ -335,6 +335,30 @@ describe('XRSessionController lifecycle', () => {
     expect(host.stopXR).toHaveBeenCalledOnce();
   });
 
+  it('sends the AR sample, clutch release and B before rendering, never repeats a stale pose', async () => {
+    const events: string[] = [];
+    const {controller, session, host, frames, stopRequests} = setup({events});
+    Object.defineProperty(session, 'environmentBlendMode', {value:'alpha-blend'});
+    await controller.enterAR();
+    const emit=(time:number,grip:boolean,b=false)=>{
+      session.inputSources=[questSource({grip,b})];
+      const frame={...poseFrame(),getViewerPose:()=>({transform:{
+        position:{x:0,y:1.6,z:0},orientation:{x:0,y:0,z:0,w:1},
+      }})} as unknown as XRFrame;
+      events.length=0;
+      host.loop?.(time,frame);
+      expect(events.indexOf('frame')).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf('render')).toBeGreaterThan(events.indexOf('frame'));
+    };
+    emit(100,false);
+    emit(120,true);
+    emit(123,false);
+    emit(156,false,true);
+    expect(events.indexOf('stop')).toBeLessThan(events.indexOf('render'));
+    expect(stopRequests).toHaveLength(1);
+    expect(frames.map(f=>f.right.grip)).toEqual([false,true,false,false]);
+  });
+
   it('closes an opaque AR session before starting controller input', async () => {
     const {controller, session, host, statuses} = setup();
     Object.defineProperty(session, 'environmentBlendMode', {value: 'opaque'});

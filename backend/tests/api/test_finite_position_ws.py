@@ -8,6 +8,32 @@ def message(**kwargs):
         kind='held',vector=[1.,0.,0.],**kwargs)
 
 
+def test_ar60_frame_gap_separates_client_interval_from_arrival_without_replaying():
+    from types import SimpleNamespace as NS
+    from app.api.teleop_ws import _publish_headset_frame
+    from app.control.robot_control import LatestVRFrame
+    events = []
+    control = NS(backend=NS(ar60_enabled=True),
+                 recorder=NS(try_write_event=lambda event, now: events.append(event) is None))
+    latest = LatestVRFrame()
+    def send(seq, timestamp, received, session='quest-one'):
+        frame = _parse_message(dict(v=1, type='vr_frame', session_id=session, seq=seq,
+            client_mono_ms=timestamp, tracking_valid=True, visibility='visible',
+            right=dict(p=[0,0,0], q=[0,0,0,1], grip=False, trigger=0)))
+        _publish_headset_frame(control, latest, frame, received*1_000_000)
+    send(1, 1000, 0)
+    send(2, 1020, 20)
+    send(2, 1020, 121)  # duplicate cannot refresh the lease
+    assert latest.snapshot().received_ns == 20_000_000
+    send(3, 1040, 140)
+    send(4, 1150, 250)
+    send(1, 0, 450, 'quest-two')
+    control.backend.ar60_enabled = False
+    send(2, 120, 570, 'quest-two')
+    assert [(e['previous_seq'], e['sequence'], e['arrival_gap_ms'], e['client_gap_ms'],
+             e['delivery_excess_ms']) for e in events] == [(2,3,120,20,100), (3,4,110,110,0)]
+
+
 def test_new_position_input_parses_without_reinterpreting_stop():
     parsed=_parse_message(message())
     assert parsed.type=='finite_position_input' and parsed.vector==(1.,0.,0.)

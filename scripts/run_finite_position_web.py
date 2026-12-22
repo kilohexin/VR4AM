@@ -15,6 +15,8 @@ ROOT=Path(__file__).resolve().parents[1]
 COMMON_CONFIG=ROOT/'config/default.yaml'
 sys.path.insert(0,str(ROOT));sys.path.insert(0,str(ROOT/'backend'))
 from scripts import real_robot_finite_position as single
+from app.control.ar60_smooth import PROFILE
+from app.control.robot_control import AR60_RETURN_MONITOR_NS
 from app.control.docker_grasp_session import SWEEP_FINE_TARGET_DELTA_M, SWEEP_MAX_FEEDBACK_LEAD_NS, SWEEP_TARGET_DELTA_M
 from app.control.finite_position_types import REAL_SWEEP_ESTIMATED_DURATION_S, REAL_SWEEP_MAX_STEPS
 from app.control.real_arm_sweep import (REAL_SWEEP_TOWARDJ_REPLY_TIMEOUT_S, READY_RETURN_PATH_JOINT_TOLERANCE_RAD, READY_RETURN_PATH_SAMPLES,
@@ -207,6 +209,24 @@ def asset_hashes(directory):
     return {str(p.resolve()):single.sha(p) for p in sorted(directory.rglob('*')) if p.is_file()}
 
 
+def current_survey(p):
+    # A preview may use historical logs. A live trial requires a new, local,
+    # same-day readonly run made with this specific application tree.
+    from scripts import real_robot_readonly_kinematics as read
+    report=json.loads(p['reference_survey'].read_bytes())
+    admission=json.loads(p['reference_admission'].read_bytes())
+    scope=admission['scope']
+    completed=datetime.fromisoformat(report['completed_utc'].replace('Z','+00:00'))
+    started=datetime.fromisoformat(admission['started_utc'].replace('Z','+00:00'))
+    now=datetime.now(UTC)
+    return (started.tzinfo is not None and completed.tzinfo is not None
+        and started<=completed<=now and started.astimezone().date()==now.astimezone().date()
+        and report.get('native_sdk_init_entered') is True and report.get('native_sdk_connect_entered') is True
+        and all(report[k]['state']=='IDLE' for k in ('initial','final'))
+        and scope['runtime_hashes']==read.runtime_hashes()
+        and p['reference_survey'].is_relative_to((ROOT/'.tmp').resolve())
+        and Path(scope['output']).resolve()==p['reference_survey'].parent)
+
 def preview(p,web_directory):
     policy=single.position_arrival_policy('coarse_grasp')
     runtime=dict(p['runtime_hashes']);runtime['scripts/run_finite_position_web.py']=single.sha(Path(__file__))
@@ -344,6 +364,26 @@ def preview(p,web_directory):
                    max_claw_force_percent=force,grasp_claw_mode='serialized_after_arm_settled',
                    claw_reply_timeout_ms=None,claw_reply_policy='wait_for_receipt_until_stop_or_disconnect',
                    tool_spin_enabled=True)
+    if p.get('ar60'):
+        if not (p.get('continuous_sweep') and p.get('operator_confirmed_return') and p.get('grasp_controls')
+                and not p.get('record_kinematics') and Path(web_directory).resolve()==(ROOT/'web/dist').resolve()):
+            raise ValueError('ar60_scope')
+        from app.control.docker_grasp_session import SEND_PERIOD_NS
+        from app.control.ar60 import FAST,FINE,JOINT_ONE_BOUND
+        source='scripts/run_ar60_smooth.py'
+        runtime[source]=single.sha(ROOT/source)
+        row.update(lead_profile=PROFILE,side_lead_mm=round(1000*FAST),
+            return_monitor_after_receipt_ms=AR60_RETURN_MONITOR_NS//1_000_000,
+            confirmed_stop_regrip_radps=BOUND_READY_REST_SPEED_RADPS,
+            fine_side_lead_mm=round(1000*FINE),fine_translation_lead_mm=14,
+            translation_lead_mm=60,mixed_side_max_mm=60,
+            distance_taper_start_mm=25,distance_taper_end_mm=130,
+            sustained_fresh_grip_catchup=True,smooth_transition=True,
+            lateral_transfer_mm=95,short_reversal_window=False,
+            reverse_policy='single_brake_anchor_while_grip_held',speed_brake=True,distance_taper=True,
+            extended_j1_only=True,standard_joint_limit_rad=.10,
+            extended_j1_limit_rad=JOINT_ONE_BOUND,plan_period_ms=SEND_PERIOD_NS//1_000_000,
+            dynamic_60_survey_current=current_survey(p),experimental_handoff=False)
     return row
 
 
@@ -363,6 +403,10 @@ def approve(p,row,approved,expected_hash,expires,confirm):
         confirmation+=OBSERVER_CONFIRM_SUFFIX
     if row.get('grasp_poses'):
         confirmation+=GRASP_CONFIRM_SUFFIX
+    if p.get('ar60'):
+        if not row.get('dynamic_60_survey_current') or not current_survey(p):
+            raise ValueError('new_ar60_readonly_required')
+        confirmation+='_AR60_SPATIAL_SMOOTH_V1'
     if (confirm!=confirmation or expiry.utcoffset()!=timedelta(0)
             or not now<expiry<=now+timedelta(minutes=10)
             or expires!=row['authorization_expires_utc']):raise ValueError('position_web_approval_expired')
@@ -404,11 +448,20 @@ def create_web_app(p,web_directory,window,client_factory):
         real_position_arm_sweep=p.get('arm_sweep',False),
         real_position_continuous_sweep=p.get('continuous_sweep',False),
         real_position_grasp_controls=p.get('grasp_controls',False))
+    if p.get('ar60'):
+        if not (p.get('continuous_sweep') and p.get('grasp_controls') and p.get('operator_confirmed_return')
+                and not p.get('record_kinematics')):
+            raise ValueError('ar60_scope')
+        app.state.ar60_enabled=True
     @app.get('/control/identity')
     async def control_identity():
         control=app.state.control
         backend=app.state.backend
         return dict(runtime='LEBAI',target_strategy='finite_position_web',hardware_verified=False,
+            **({'lead_profile':PROFILE,'side_lead_mm':60,'translation_lead_mm':60,'plan_period_ms':100,'kinematics_subscription':False,
+                'return_monitor_after_receipt_ms':AR60_RETURN_MONITOR_NS//1_000_000,
+                'confirmed_stop_regrip_radps':BOUND_READY_REST_SPEED_RADPS}
+               if getattr(backend,'ar60_enabled',False) else {}),
             arm_sweep=p.get('arm_sweep',False),
             continuous_sweep=p.get('continuous_sweep',False),
             grasp_controls=p.get('grasp_controls',False),
@@ -568,7 +621,7 @@ def parser():
     return p
 
 
-def main(argv=None):
+def main(argv=None,*,ar60=False):
     cli=parser()
     args=cli.parse_args(argv)
     arm_sweep=args.arm_sweep or args.continuous_sweep
@@ -601,7 +654,10 @@ def main(argv=None):
     p['operator_confirmed_return']=args.operator_confirmed_ready_return
     p['record_kinematics']=args.record_kinematics
     p['grasp_controls']=args.grasp_controls
+    p['ar60']=ar60
     row=preview(p,args.web_directory)
+    if args.execute and ar60 and not row['dynamic_60_survey_current']:
+        raise ValueError('new_ar60_readonly_required')
     if not args.execute:print(json.dumps(row,indent=2));return 0
     if not all((args.approved_preview,args.expected_preview_sha256,args.expires_utc,args.confirm)):
         raise ValueError('position_web_explicit_approval_required')
