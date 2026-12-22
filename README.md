@@ -2,7 +2,7 @@
 
 更新于 **2026 年 12 月 22 日**。当前工作分支为 `codex/ar60-continuity`。
 
-**先看[AR60 固定版本、重建与连续操控](docs/ar60-continuity.md)。** 真机 AR 已完成轻物体抓取、搬运和放置。当前优先解决回位中断和短暂断流后的控制恢复，再优化高速跟随。
+**先看[交接清单、阻塞项和后续任务](HANDOFF.md)**，再看 [AR60 固定版本、重建与连续操控](docs/ar60-continuity.md)。 真机 AR 已完成轻物体抓取、搬运和放置。当前优先解决回位中断和短暂断流后的控制恢复，再优化高速跟随。
 
 统一网页按环境提供 Docker VR 或真机 AR。Git 冻结点为 `1a30cd4`。AR60 已在真机触发多轴高速追赶。本分支收录 12 月 22 日的回位与断流修复，当前只完成离线验证。下方旧版脚本用于历史实验，不能用于识别或启动最新现场候选。
 
@@ -39,7 +39,7 @@ python -m venv .venv
 .venv/Scripts/python.exe -m pip install -e "./backend[dev,real]"
 Set-Location web
 npm ci
-npm run build
+npm run build:teleop
 Set-Location ..
 ```
 
