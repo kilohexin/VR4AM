@@ -372,6 +372,11 @@ def preview(p,web_directory):
         from app.control.ar60 import FAST,FINE,JOINT_ONE_BOUND
         source='scripts/run_ar60_smooth.py'
         runtime[source]=single.sha(ROOT/source)
+        from scripts.check_ar60_release import release_id
+        runtime['scripts/check_ar60_release.py'] = single.sha(Path(__file__).with_name('check_ar60_release.py'))
+        assets = {Path(name).relative_to(ROOT.resolve()).as_posix(): digest
+                  for name, digest in row['web_hashes'].items()}
+        row['ar60_release_id'] = release_id({**runtime, **assets})
         row.update(lead_profile=PROFILE,side_lead_mm=round(1000*FAST),
             return_monitor_after_receipt_ms=AR60_RETURN_MONITOR_NS//1_000_000,
             confirmed_stop_regrip_radps=BOUND_READY_REST_SPEED_RADPS,
@@ -406,6 +411,8 @@ def approve(p,row,approved,expected_hash,expires,confirm):
     if p.get('ar60'):
         if not row.get('dynamic_60_survey_current') or not current_survey(p):
             raise ValueError('new_ar60_readonly_required')
+        from scripts.check_ar60_release import require_release
+        require_release(ROOT, row['ar60_release_id'])
         confirmation+='_AR60_SPATIAL_SMOOTH_V1'
     if (confirm!=confirmation or expiry.utcoffset()!=timedelta(0)
             or not now<expiry<=now+timedelta(minutes=10)
@@ -458,7 +465,7 @@ def create_web_app(p,web_directory,window,client_factory):
         control=app.state.control
         backend=app.state.backend
         return dict(runtime='LEBAI',target_strategy='finite_position_web',hardware_verified=False,
-            **({'lead_profile':PROFILE,'side_lead_mm':60,'translation_lead_mm':60,'plan_period_ms':100,'kinematics_subscription':False,
+            **({'ar60_release_id':p['ar60_release_id'],'lead_profile':PROFILE,'side_lead_mm':60,'translation_lead_mm':60,'plan_period_ms':100,'kinematics_subscription':False,
                 'return_monitor_after_receipt_ms':AR60_RETURN_MONITOR_NS//1_000_000,
                 'confirmed_stop_regrip_radps':BOUND_READY_REST_SPEED_RADPS}
                if getattr(backend,'ar60_enabled',False) else {}),
@@ -560,6 +567,8 @@ async def serve(p,row,args):
                 observer=None
                 observer_status='start_failed'
         return native
+    if p.get('ar60'):
+        p['ar60_release_id'] = row['ar60_release_id']
     app=create_web_app(p,args.web_directory,window,connect)
     shutdown_grace=CONTINUOUS_SWEEP_STOP_CLEANUP_GRACE_S if window.continuous_sweep else 1
     server=uvicorn.Server(uvicorn.Config(app,host='127.0.0.1',port=8769,log_level='info',

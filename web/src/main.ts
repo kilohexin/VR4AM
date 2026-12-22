@@ -330,10 +330,11 @@ function updateConsoleEntry(): void {
 }
 
 function updateController(controller: {tracking: boolean; grip: boolean; trigger: number}): void {
+  const gripChanged = latestGrip !== controller.grip;
   latestGrip = controller.grip;
   hud.setController(controller);
   if (controller.tracking) armPanel.observeGrip(controller.grip);
-  refreshSettingsPanel();
+  if (gripChanged) refreshSettingsPanel();
 }
 
 function sendVRDisarm(): void {
@@ -433,6 +434,7 @@ function onRobotState(state: RobotStateMessage): void {
       || (environment==='real'&&(state.backend!=='LEBAI'||state.real_robot_mode!=='control'
         ||state.finite_position?.continuous_sweep!==true))) {
     socket.close();
+    socket = createSocket();
     hud.showSceneError('控制环境与入口不匹配');
     return;
   }

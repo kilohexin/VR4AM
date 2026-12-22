@@ -66,6 +66,7 @@ export class Hud {
   private readonly targetControlValue: HTMLElement;
   private readonly inputHelpValue: HTMLElement;
   private lastFault: string | null = null;
+  private lastController: ControllerHudState | null = null;
 
   constructor(root: Element) {
     root.classList.add('operator-console');
@@ -222,13 +223,22 @@ export class Hud {
 
   setController(state: ControllerHudState): void {
     const trigger = clamp01(state.trigger);
-    this.trackingValue.textContent = state.tracking ? '有效' : '无效';
-    this.trackingValue.dataset.tone = state.tracking ? 'healthy' : 'muted';
-    this.gripValue.textContent = state.grip ? '按住' : '松开';
-    this.gripValue.dataset.tone = state.grip ? 'active' : 'healthy';
-    this.gripShape.dataset.grip = state.grip ? 'closed' : 'open';
-    this.triggerValue.textContent = `${Math.round(trigger * 100)}%`;
-    this.triggerFill.style.height = `${trigger * 100}%`;
+    const last = this.lastController;
+    if (last?.tracking === state.tracking && last.grip === state.grip && last.trigger === trigger) return;
+    if (last?.tracking !== state.tracking) {
+      this.trackingValue.textContent = state.tracking ? '有效' : '无效';
+      this.trackingValue.dataset.tone = state.tracking ? 'healthy' : 'muted';
+    }
+    if (last?.grip !== state.grip) {
+      this.gripValue.textContent = state.grip ? '按住' : '松开';
+      this.gripValue.dataset.tone = state.grip ? 'active' : 'healthy';
+      this.gripShape.dataset.grip = state.grip ? 'closed' : 'open';
+    }
+    if (last?.trigger !== trigger) {
+      this.triggerValue.textContent = `${Math.round(trigger * 100)}%`;
+      this.triggerFill.style.height = `${trigger * 100}%`;
+    }
+    this.lastController = {tracking: state.tracking, grip: state.grip, trigger};
   }
 
   setRobotState(state: RobotHudState): void {

@@ -973,3 +973,23 @@ describe('ArmPanel simulator safety', () => {
     expect(panel.feedbackText).toBe('');
   });
 });
+
+it('does not redraw unchanged Grip frames but rechecks eligibility after stopping',()=>{
+ const root=document.querySelector('#panel')!;
+ const panel=new ArmPanel(root,vi.fn());
+ panel.setConnectionStatus({state:'connected'});
+ panel.setMode('READY');
+ panel.observeGrip(false);
+ const observer=new MutationObserver(()=>{});
+ observer.observe(root,{attributes:true,childList:true,subtree:true});
+ for(let i=0;i<90;i++)panel.observeGrip(false);
+ const count=observer.takeRecords().length;
+ observer.disconnect();
+ expect(count).toBe(0);
+ panel.noteStopRequested('stop-1');
+ panel.handleDisarmAck({v:1,type:'disarm_ack',request_id:'stop-1'});
+ panel.setMode('READY');
+ expect(panel.armButton.disabled).toBe(true);
+ panel.observeGrip(false);
+ expect(panel.armButton.disabled).toBe(false);
+});

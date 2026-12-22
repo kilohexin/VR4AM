@@ -204,6 +204,8 @@ export class ArmPanel {
 
   observeGrip(grip: boolean): void {
     if (this.automationActive) return;
+    const changed = this.gripPressed !== grip;
+    const wasEligible = this.eligible;
     this.gripPressed = grip;
     if (
       !grip &&
@@ -218,7 +220,8 @@ export class ArmPanel {
     ) {
       this.eligible = true;
     }
-    this.syncButtonState();
+    // Still evaluate eligibility on every release sample, including after a stop ack.
+    if (changed || wasEligible !== this.eligible) this.syncButtonState();
   }
 
   setConnected(connected: boolean): void {

@@ -118,3 +118,49 @@ it('allows closing the real connection even when a fault cannot be reset',async 
   expect(connection.textContent).toBe('连接真机');
  } finally {window.history.replaceState(null,'',url);}
 });
+
+it.each(['occupied','timeout','mismatch'])('allows manual retry after %s, ignores the retired connection',async problem=>{
+ const path=window.location.pathname;
+ window.history.replaceState(null,'','/teleop/real/');
+ vi.stubGlobal('isSecureContext',true);
+ vi.stubGlobal('WebSocket',MemorySocket);
+ Object.defineProperty(navigator,'xr',{configurable:true,value:{}});
+ document.body.innerHTML='<div id="app"></div>';
+ try {
+  await import('../src/main');
+  vi.useFakeTimers();
+  const button=document.querySelector<HTMLButtonElement>('.console-entry-button')!;
+  const status=document.querySelector('.entry-status')!;
+  button.click();
+  const first=MemorySocket.current;
+  if(problem!=='timeout') first.open();
+  if(problem==='occupied'){
+   first.receive({v:1,type:'connection_rejected',reason:'controller_occupied',message:'已有控制端'});
+   expect(status.textContent).toContain('占用');
+  }else if(problem==='mismatch'){
+   first.receive({...fixture,backend:'LEBAI_FAKE'});
+  }else{
+   vi.advanceTimersByTime(10_000);
+   expect(status.textContent).toContain('不可达');
+  }
+  expect(first.readyState).toBe(3);
+  vi.advanceTimersByTime(30_000);
+  expect(MemorySocket.current).toBe(first);
+  expect(button.disabled).toBe(false);
+  button.click();
+  const retry=MemorySocket.current;
+  expect(retry).not.toBe(first);
+  retry.open();
+  first.onopen?.();
+  first.onclose?.();
+  first.receive({v:1,type:'connection_rejected',reason:'backend_fault',message:'old'});
+  vi.advanceTimersByTime(20_000);
+  expect(retry.readyState).toBe(1);
+  expect(button.textContent).toBe('断开真机');
+  expect(retry.sent.map(m=>m.type)).toEqual(['hello']);
+  expect(document.querySelector<HTMLButtonElement>('.command-button--arm')!.disabled).toBe(true);
+ }finally{
+  vi.useRealTimers();
+  window.history.replaceState(null,'',path);
+ }
+});

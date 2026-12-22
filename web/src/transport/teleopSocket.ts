@@ -45,12 +45,15 @@ const INITIAL_RECONNECT_DELAY_MS = 250;
 const MAX_RECONNECT_DELAY_MS = 2_000;
 const OCCUPIED_INITIAL_RECONNECT_DELAY_MS = 2_000;
 const OCCUPIED_MAX_RECONNECT_DELAY_MS = 5_000;
+// Applies only while a manually opened browser connection is negotiating.
+const MANUAL_OPEN_TIMEOUT_MS = 10_000;
 const OPEN_READY_STATE = 1;
 const CONNECTING_READY_STATE = 0;
 
 export class TeleopSocket {
   private socket: WebSocket | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private openTimer: ReturnType<typeof setTimeout> | null = null;
   private occupied = false;
   private reconnectDelayMs = INITIAL_RECONNECT_DELAY_MS;
   private occupiedReconnectDelayMs = OCCUPIED_INITIAL_RECONNECT_DELAY_MS;
@@ -118,6 +121,7 @@ export class TeleopSocket {
   close(): void {
     if (this.explicitClose) return;
     this.explicitClose = true;
+    this.clearOpenTimer();
     this.generation += 1;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -127,6 +131,11 @@ export class TeleopSocket {
     this.socket = null;
     if (socket !== null) this.onConnectionChange({state: 'disconnected'});
     socket?.close();
+  }
+
+  private clearOpenTimer(): void {
+    if (this.openTimer !== null) clearTimeout(this.openTimer);
+    this.openTimer = null;
   }
 
   private openSocket(): void {
@@ -144,13 +153,24 @@ export class TeleopSocket {
       }
       return;
     }
+    this.clearOpenTimer();
     this.socket = socket;
+    this.occupied = false;
     let opened = false;
+    if (!this.autoReconnect) {
+      this.openTimer = setTimeout(() => {
+        if (!this.isCurrent(socket, generation) || socket.readyState !== CONNECTING_READY_STATE) return;
+        this.openTimer = null;
+        this.socket = null;
+        socket.close();
+        this.onConnectionChange({state: 'unreachable'});
+      }, MANUAL_OPEN_TIMEOUT_MS);
+    }
 
     socket.onopen = () => {
       if (!this.isCurrent(socket, generation)) return;
+      this.clearOpenTimer();
       opened = true;
-      this.occupied = false;
       this.onConnectionChange({state: 'connected'});
       this.sendControl({
         v: PROTOCOL_VERSION,
@@ -167,6 +187,12 @@ export class TeleopSocket {
           if(message.reason==='backend_fault'){
             this.explicitClose=true;this.socket=null;
             this.onConnectionChange({state:'faulted',message:message.message});socket.close();return;
+          }
+          // A rejected owner must be retired before the next manual click,
+          // even if the server has not sent the close handshake yet.
+          if (!this.autoReconnect) {
+            this.socket = null;
+            socket.close();
           }
           this.occupied = true;
           this.reconnectDelayMs = this.occupiedReconnectDelayMs;
@@ -190,6 +216,7 @@ export class TeleopSocket {
 
     socket.onclose = () => {
       if (!this.isCurrent(socket, generation)) return;
+      this.clearOpenTimer();
       this.socket = null;
       if (!this.occupied) {
         this.onConnectionChange({state: opened || this.autoReconnect ? 'disconnected' : 'unreachable'});

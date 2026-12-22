@@ -37,6 +37,12 @@ def test_dry_profile_is_bound_and_not_accepted_for_execution(capsys,monkeypatch,
     monkeypatch.setattr(web.single,'load_sdk',lambda:pytest.fail('SDK load'))
     assert ar.main(inputs)==0
     row=json.loads(capsys.readouterr().out)
+    assert len(row['ar60_release_id']) == 64
+    from scripts.check_ar60_release import release_id
+    public = {**row['runtime_hashes'], 'web/dist/index.html':next(iter(row['web_hashes'].values()))}
+    assert row['ar60_release_id'] == release_id(public)
+    assert row['ar60_release_id'] != release_id({**public, 'web/dist/index.html':'0'*64})
+    assert row['ar60_release_id'] != release_id({**public, 'scripts/run_ar60_smooth.py':'0'*64})
     assert row['motion_authorized'] is False and row['max_connections']==1
     assert row['side_lead_mm']==60 and row['fine_side_lead_mm']==18 and row['translation_lead_mm']==60 and row['fine_translation_lead_mm']==14
     assert row['continuous_sweep'] and row['prepare_path_confirmation']=='operator_confirms_clearance_on_second_a'
@@ -82,10 +88,12 @@ def test_offline_web_factory_no_native_connection(monkeypatch,inputs):
     fake.towardj=fake.movel=forbidden
     async def factory(ip):return fake
     w=web.WebWindow(lambda:None,arm_sweep=True,continuous_sweep=True,grasp_controls=True)
+    p['ar60_release_id']='a'*64
     app=web.create_web_app(p,web.ROOT/'web/dist',w,factory)
     with TestClient(app) as client:
         assert client.get('/').status_code==200
         identity=client.get('/control/identity').json()
+        assert identity['ar60_release_id'] == 'a'*64
         assert identity['side_lead_mm']==60 and identity['return_monitor_after_receipt_ms']==200
         assert identity['confirmed_stop_regrip_radps']==.02 and not identity['kinematics_subscription']
         assert client.get('/control/identity').json()['lead_profile']=='ar60-spatial-smooth-v1'
@@ -101,3 +109,14 @@ def test_offline_web_factory_no_native_connection(monkeypatch,inputs):
         assert (session.sweep_scale,session.sweep_joint_speed,session.sweep_acceleration)==(1.,1.5,5.)
         assert not fake.write_calls
         c.finite_position_session=None
+
+def test_ar60_release_id_rejects_other_builds_without_site_inputs(tmp_path):
+    from scripts.check_ar60_release import release_id, require_release
+    manifest = {'scripts/run_ar60_smooth.py':'b'*64,'web/dist/index.html':'a'*64,
+                'web/scripts/ar60Proxy.mjs':'c'*64}
+    (tmp_path/'docs').mkdir()
+    (tmp_path/'docs/ar60-release.json').write_text(json.dumps(manifest),encoding='utf8')
+    public = {k:v for k,v in manifest.items() if k!='web/scripts/ar60Proxy.mjs'}
+    require_release(tmp_path, release_id(public))
+    with pytest.raises(ValueError,match='ar60_release_mismatch'):
+        require_release(tmp_path, release_id({**public, 'web/dist/index.html':'d'*64}))

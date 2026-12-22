@@ -356,3 +356,18 @@ describe('Chinese simulator HUD', () => {
     expect(document.querySelector<HTMLElement>('.scene-notice')?.hidden).toBe(true);
   });
 });
+
+it('renders changed input values without rewriting identical controller frames',()=>{
+ const root=document.querySelector('#app')!;
+ const hud=new Hud(root);
+ const frame={tracking:true,grip:true,trigger:.2};
+ hud.setController(frame);
+ const observer=new MutationObserver(()=>{});
+ observer.observe(root,{attributes:true,childList:true,subtree:true});
+ for(let i=0;i<90;i++)hud.setController({...frame});
+ const count=observer.takeRecords().length;
+ hud.setController({...frame,trigger:.8});
+ expect(observer.takeRecords().length).toBeGreaterThan(0);
+ observer.disconnect();
+ expect(count).toBe(0);
+});

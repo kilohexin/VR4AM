@@ -11,9 +11,9 @@ const dir=fileURLToPath(new URL('../..',import.meta.url));
 const live=process.argv[2]==='--lab';
 const lan=live?process.argv[3]:'127.0.0.1';
 assert(isIPv4(lan));
-execFileSync(resolve(dir,'.venv/Scripts/python.exe'),[
-  resolve(dir,'scripts/check_ar60_release.py'),...(live?['--with-sdk']:[])
-],{stdio:'inherit',windowsHide:true});
+const checked=execFileSync(resolve(dir,'.venv/Scripts/python.exe'),[
+  resolve(dir,'scripts/check_ar60_release.py'),...(live?['--release-id']:[])
+],{encoding:'utf8',windowsHide:true}).trim();
 if(live){
   assert.equal(process.argv.length,4);
   assert(!lan.startsWith('127.') && lan!=='0.0.0.0');
@@ -21,6 +21,8 @@ if(live){
   const response=await fetch('http://127.0.0.1:8769/control/identity',{redirect:'error',signal:AbortSignal.timeout(2000)});
   assert(response.ok);
   const id=await response.json();
+  assert.match(checked,/^[0-9a-f]{64}$/);
+  assert.equal(id.ar60_release_id,checked,'AR60 网页与运行中的后端版本不匹配');
   assert(id.lead_profile==='ar60-spatial-smooth-v1' && id.side_lead_mm===60 && id.translation_lead_mm===60 && id.kinematics_subscription===false && id.plan_period_ms===100);
   assert(id.return_monitor_after_receipt_ms===200 && id.confirmed_stop_regrip_radps===0.02);
   assert(!id.latched_fault && !id.control_fault && !id.session_owned);
@@ -53,7 +55,8 @@ const ipTLS={name:'lab-ip-tls',enforce:'post',configResolved(c){
 const {config}=await loadConfigFromFile({command:'serve',mode:'production',isPreview:true},resolve('vite.teleop.config.ts'),process.cwd(),'error',undefined,'runner');
 if(!live) for(const proxy of Object.values(config.preview.proxy))proxy.target='http://127.0.0.1:1';
 const server=await preview({...config,configFile:false,plugins:[...config.plugins.filter(p=>p.name!=='vite:basic-ssl'),ipTLS],
- build:{outDir:resolve(dir,'web/dist')},preview:{...config.preview,host,port,strictPort:true,open:false}});
+ build:{outDir:resolve(dir,'web/dist')},preview:{...config.preview,host,port,strictPort:true,open:false,
+   headers:{'Cache-Control':'no-store'}}});
 const s=server.httpServer;
 const log=(...v)=>console.log(new Date().toISOString(),...v);
 s.on('connection',c=>log('TCP',c.remoteAddress));
