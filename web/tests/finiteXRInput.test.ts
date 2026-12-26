@@ -116,8 +116,8 @@ const realClawState:RobotStateMessage={...state,backend:'LEBAI',finite_position:
 
 function realClawRig(){
  const r=rig();
- const apply=(t:number,direction:-1|0|1,options:{left?:boolean;tracking?:boolean;gripper?:number;fresh?:boolean}={})=>{
-  r.setNow(t);r.xr.update({...realClawState,gripper:options.gripper??.5},options.fresh===false?t-110:t);
+ const apply=(t:number,direction:-1|0|1,options:{left?:boolean;tracking?:boolean;gripper?:number;fresh?:boolean;age?:number}={})=>{
+  r.setNow(t);r.xr.update({...realClawState,gripper:options.gripper??.5},t-(options.age??(options.fresh===false?110:0)));
   r.xr.holdClaw(direction,t,options.left!==false);
   r.xr.apply({v:1,type:'vr_frame',session_id:'quest-test',seq:t,client_mono_ms:t,
    tracking_valid:options.tracking!==false,visibility:'visible',
@@ -127,6 +127,34 @@ function realClawRig(){
   accepted:true,message:'returned'});
  return {...r,apply,acknowledge};
 }
+
+it('keeps a tracked release across a short display gap and commits once on fresh idle feedback',()=>{
+ const r=realClawRig();
+ r.apply(0,0);r.apply(20,1);r.apply(60,1);
+ r.apply(100,1,{fresh:false});r.apply(140,0,{fresh:false});
+ expect(r.claws).toHaveLength(0);
+ r.apply(160,0);r.apply(180,0);
+ expect(r.claws.map(c=>c.value)).toEqual([.55]);
+});
+
+it.each([139.16,178.22,787.01,1120.73])('replays a %d ms display interruption with a tracked release',gap=>{
+ const r=realClawRig();
+ r.apply(0,0);r.apply(20,1);
+ for(let t=40;t<gap+20;t+=20)r.apply(t,t>=140?0:1,{age:t-20});
+ expect(r.claws).toHaveLength(0);
+ r.apply(Math.ceil(gap+20),0);
+ expect(r.claws).toHaveLength(gap<200?1:0);
+});
+
+it.each(['repress','tracking','disconnect'])('drops deferred release on %s',reason=>{
+ const r=realClawRig();
+ r.apply(0,0);r.apply(20,1);r.apply(60,1);
+ r.apply(80,0,{fresh:false});
+ if(reason==='disconnect')r.xr.reset('xr_disconnected');
+ r.apply(100,reason==='repress'?1:0,{tracking:reason!=='tracking'});
+ r.apply(120,0);
+ expect(r.claws).toHaveLength(0);
+});
 
 it('previews proportional closed percentages and commits only once on a tracked release',()=>{
  const r=realClawRig();

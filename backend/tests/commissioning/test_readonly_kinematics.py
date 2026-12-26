@@ -54,12 +54,22 @@ async def test_fixed_readonly_survey_has_no_writes_or_motion_verdict(settings, s
     assert not report['motion_authorized'] and not report['hardware_stop_verified']
     assert report['runtime'] == 'SIMULATION'
     assert client.write_calls == [] and client.fk_count == 4
-    assert len([x for x in client.read_calls if x == 'get_kin_data']) == 2
+    assert len([x for x in client.read_calls if x == 'get_kin_data']) == 4
     assert report['candidate']['qd'] == [0.] * 6
     assert report['candidate']['qdd'] == [0.] * 6
     assert report['candidate_full_endpoint_feasible'] == (report['progress_fraction'] == 1.)
     assert report['target']['p'][2] == pytest.approx(.4002)
     assert [x['role'] for x in report['fk_samples']] == ['feedback', 'goal', 'midpoint', 'endpoint']
+
+
+async def test_survey_tolerates_one_speed_sample_without_rewriting_it(settings):
+    c = SurveyClient()
+    rows = [copy.deepcopy(c.kin_data) for _ in range(4)]
+    rows[0]['actual_joint_speed'][5] = .009587379924285258
+    c.get_kin_data = AsyncMock(side_effect=rows)
+    r = await collect(settings, c)
+    assert r['complete'] and r['stationarity']['nonzero_frames'] == 1
+    assert len(r['calls']) <= 24 and not c.write_calls
 
 
 def test_timing_breakdown_separates_sdk_await_from_diagnostic_checks():
@@ -244,12 +254,19 @@ async def test_vendor_exception_message_is_not_copied(settings):
     assert not report['complete'] and 'secret-password' not in json.dumps(report)
 
 
+def advance_samples(monkeypatch, clock):
+    async def advance(seconds):
+        clock[0] += round(seconds * 1e9)
+    monkeypatch.setattr(survey, '_space_samples', advance)
+
+
 async def test_measured_chain_over_vr_ttl_is_evidence_only(settings, monkeypatch):
     client = SurveyClient()
     clock = [1_000_000_000]
     monkeypatch.setattr(survey, 'monotonic_ns', lambda: clock[0])
     original = client.kinematics_forward
 
+    advance_samples(monkeypatch, clock)
     async def slow(q):
         result = await original(q)
         clock[0] += 30_000_000
@@ -329,6 +346,7 @@ async def test_strict_vr_lease_boundary_is_not_renewed(settings, monkeypatch):
     monkeypatch.setattr(survey, 'monotonic_ns', lambda: clock[0])
     original = client.kinematics_forward
 
+    advance_samples(monkeypatch, clock)
     async def boundary(q):
         result = await original(q)
         if client.fk_count == 4:

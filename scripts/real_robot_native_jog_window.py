@@ -61,11 +61,22 @@ def _reference(path, settings):
                 or any(r.get(flag) is not False for flag in ('hardware_verified','joint_bounds_verified',
                     'braking_verified','continuous_control_admitted','motion_authorized'))):
             raise ValueError
+        window = 'stationarity' in r
+        if window:
+            from app.commissioning.readonly_kinematics import stationary_window
+            retained = bool(r['initial']['running_motion'])
+            if (r['initial']['running_motion'] != r['final']['running_motion']
+                    or stationary_window(calls, expected_frames=2 if retained else 4) != r['stationarity']):
+                raise ValueError
+            frames = [c['raw'] for c in calls if c['method'] == 'get_kin_data']
+            for obs, raw in zip((r['initial'], r['final']), frames[-2:], strict=True):
+                if obs['q'] != raw['actual_joint_pose'] or obs['qd'] != raw['actual_joint_speed']:
+                    raise ValueError
         for state in (r['initial'],r['final']):
             if state['state'] not in ('IDLE','PAUSED') or state['velocity_factor']!=100:
                 raise ValueError
             if not np.isfinite(np.array([state[k] for k in ('q','qd','qdd')],dtype=float)).all():raise ValueError
-            if len(state['q'])!=6 or any(state['qd']):raise ValueError
+            if len(state['q'])!=6 or (not window and any(state['qd'])):raise ValueError
         initial=r['initial'];tool=Pose.model_validate(initial['tcp_setting'])
         final_tool=Pose.model_validate(r['final']['tcp_setting'])
         e=settings.expected_tcp

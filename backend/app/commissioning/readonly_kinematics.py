@@ -192,7 +192,62 @@ def _explicit_clear_estop(raw):
     return explicit and estop_fault(raw) is None
 
 
-async def _observe(client, calls, settings):
+STILL_PEAK_RADPS = .01
+STILL_DRIFT_RAD = .001
+STILL_MIN_SPAN_MS = 200
+
+
+def stationary_window(records, *, expected_frames=None):
+    # Replay from owned SDK returns, including intermediate excursions.
+    rows = [row for row in records if row['method'] == 'get_kin_data']
+    q, peaks, times = [], [], []
+    for row in rows:
+        raw = row['raw']
+        q.append(joint_vector(raw.get('actual_joint_pose'), 'actual_joint_pose'))
+        peaks.append(max(map(abs, joint_vector(raw.get('actual_joint_speed'), 'actual_joint_speed'))))
+        if any(joint_vector(raw.get('target_joint_speed'), 'target_joint_speed')):
+            raise SurveyError('survey_stationarity_target_motion')
+        times.append(row['sdk_await_completed_ns'])
+    if not rows or any(type(t) is not int for t in times) or any(b <= a for a,b in zip(times, times[1:])):
+        raise SurveyError('survey_stationarity_invalid_samples')
+    drift = max(max(axis)-min(axis) for axis in zip(*q, strict=True))
+    pulses = sum(v > 0 for v in peaks)
+    span_ms = (times[-1] - times[0]) / 1e6
+    if max(peaks) > STILL_PEAK_RADPS or pulses > 1:
+        raise SurveyError('survey_stationarity_speed')
+    if drift > STILL_DRIFT_RAD:
+        raise SurveyError('survey_stationarity_drift')
+    if expected_frames is not None and (len(rows) != expected_frames or span_ms < STILL_MIN_SPAN_MS):
+        raise SurveyError('survey_stationarity_incomplete')
+    return dict(frames=len(rows), span_ms=span_ms, peak_radps=max(peaks),
+                nonzero_frames=pulses, max_joint_span_rad=drift)
+
+
+async def _space_samples(seconds):
+    await asyncio.sleep(seconds)
+
+
+async def read_stationary_feedback(read, calls, settings, *, initial, retained=False):
+    # Two spare calls are available unless both observations need an ID lookup.
+    count = 3 if initial and not retained else 1
+    for i in range(count):
+        if i:
+            await _space_samples(.06)
+        raw = await read('get_kin_data')
+        if not isinstance(raw, dict):
+            raise SurveyError('survey_invalid_kinematics')
+        acc = joint_vector(raw.get('actual_joint_acc'), 'actual_joint_acc')
+        if max(map(abs, acc)) > settings.control.max_joint_acceleration_radps2:
+            raise SurveyError('survey_stationarity_acceleration')
+        pose_from_lebai(raw.get('actual_tcp_pose'))
+        summary = stationary_window(calls.report['calls'],
+            expected_frames=None if initial else (2 if retained else 4))
+    if not initial:
+        calls.report['stationarity'] = summary
+    return raw
+
+
+async def _observe(client, calls, settings, *, initial):
     async def read(name, *args):
         return await calls.call(name, lambda: getattr(client, name)(*args))
 
@@ -210,16 +265,12 @@ async def _observe(client, calls, settings):
             motion_state = await read('get_motion_state', running)
             if type(motion_state) is not str or motion_state.strip().upper() != 'FINISHED':
                 raise SurveyError('survey_running_motion_not_finished')
-    raw = await read('get_kin_data')
-    if not isinstance(raw, dict):
-        raise SurveyError('survey_invalid_kinematics')
+    raw = await read_stationary_feedback(read, calls, settings, initial=initial)
     q = joint_vector(raw.get('actual_joint_pose'), 'actual_joint_pose')
     qd = joint_vector(raw.get('actual_joint_speed'), 'actual_joint_speed')
     qdd = joint_vector(raw.get('actual_joint_acc'), 'actual_joint_acc')
     tcp = pose_from_lebai(raw.get('actual_tcp_pose'))
     setting = pose_from_lebai(await read('get_tcp'))
-    if any(v != 0. for v in qd):
-        raise SurveyError('survey_reported_speed_not_stationary')
     expected = pose_from_lebai(asdict(settings.expected_tcp))
     error = _pose_error(setting, expected)
     if (error['position_m'] > settings.tcp_position_tolerance_m
@@ -240,7 +291,7 @@ async def collect(settings, factory, admit, report):
         client = await calls.call('connect', lambda: factory(settings.ip))
         if any(not callable(getattr(client, name, None)) for name in READ_METHODS):
             raise SurveyError('survey_capability_missing')
-        initial = report['initial'] = await _observe(client, calls, settings)
+        initial = report['initial'] = await _observe(client, calls, settings, initial=True)
         origin = Pose.model_validate(initial['tcp'])
         position = list(origin.p)
         position[2] += distance_m
@@ -301,7 +352,8 @@ async def collect(settings, factory, admit, report):
         report['chain_elapsed_ms'] = (monotonic_ns() - chain_started) / 1e6
         report['chain_within_vr_lease'] = 0 <= report['chain_elapsed_ms'] < 100
         report['chain_timing_scope'] = 'IK, construction, four FK and readonly admission checks; not controller execution'
-        final = report['final'] = await _observe(client, calls, settings)
+        await _space_samples(.21)
+        final = report['final'] = await _observe(client, calls, settings, initial=False)
         if (initial['state'] != final['state']
                 or max(abs(a - b) for a, b in zip(initial['q'], final['q'])) > .001
                 or not _agree(Pose.model_validate(initial['tcp']), Pose.model_validate(final['tcp']))

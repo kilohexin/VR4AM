@@ -58,7 +58,7 @@ async def test_jog_profile_injected_execution_is_one_attempt_with_saved_report(c
     entry,plan,kwargs=jog_context(context);client=JacobianClient();factory=AsyncMock(return_value=client)
     r=await entry.execute(plan,**kwargs,client_factory=factory)
     assert r['complete'] and r['jacobian_collected'] and not r['continuous_control_admitted']
-    assert len(r['calls'])==27 and len(client.fk_inputs)==13 and client.write_calls==[]
+    assert len(r['calls'])==29 and len(client.fk_inputs)==13 and client.write_calls==[]
     assert json.loads((plan['output']/'result.json').read_text())==r
     with pytest.raises(FileExistsError):await entry.execute(plan,**kwargs,client_factory=factory)
     assert factory.await_count==1

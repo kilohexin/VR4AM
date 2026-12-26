@@ -15,7 +15,7 @@ from app.commissioning.native_jog_mdh import MdhTool
 from app.robots.lebai_codec import pose_to_lebai
 from app.schemas.messages import Pose
 from tests.commissioning.test_native_jog_mdh import independent_transform
-from tests.commissioning.test_readonly_kinematics import settings
+from tests.commissioning.test_readonly_kinematics import settings, advance_samples
 from tests.robots.fake_lebai import FakeLebaiClient, IDLE_Q
 
 
@@ -56,7 +56,7 @@ async def test_fixed_scope_collects_six_independent_directions_without_writes(se
     client=JacobianClient();client.robot_state=state
     r=await collect(settings,client)
     assert r['complete'] and r['feedback_fk_consistent'] and r['jacobian_collected']
-    assert len(r['calls'])==27 and len(client.fk_inputs)==13
+    assert len(r['calls'])==29 and len(client.fk_inputs)==13
     assert client.fk_inputs[0]==list(IDLE_Q)
     for i in range(6):
         minus,plus=client.fk_inputs[1+2*i:3+2*i]
@@ -144,6 +144,44 @@ async def test_retained_id_cannot_become_running_after_fk(settings):
     assert len(c.fk_inputs)==13 and c.write_calls==[]
 
 
+@pytest.mark.parametrize('pulse', [0, 1, 2, 3])
+async def test_stationary_window_preserves_isolated_encoder_pulse(settings, pulse):
+    c = JacobianClient()
+    rows = [copy.deepcopy(c.kin_data) for _ in range(4)]
+    rows[pulse]['actual_joint_speed'][5] = .009587379924285258
+    rows[pulse]['actual_joint_acc'][5] = .1917475984857051
+    c.get_kin_data = AsyncMock(side_effect=rows)
+    r = await collect(settings, c)
+    assert r['complete'] and len(r['calls']) == 29
+    assert r['stationarity']['nonzero_frames'] == 1
+    assert r['stationarity']['frames'] == 4
+    assert r['stationarity']['span_ms'] >= 200
+    assert r['stationarity']['peak_radps'] == rows[pulse]['actual_joint_speed'][5]
+    assert not c.write_calls and not r['motion_authorized']
+
+
+@pytest.mark.parametrize('damage', ['return_drift', 'two_pulses', 'target', 'large', 'late_drift'])
+async def test_uncertain_stationary_window_rejects(settings, damage):
+    c = JacobianClient()
+    rows = [copy.deepcopy(c.kin_data) for _ in range(4)]
+    if damage == 'return_drift':
+        rows[1]['actual_joint_pose'][1] += .0006
+        rows[2]['actual_joint_pose'][1] -= .0006
+    elif damage == 'two_pulses':
+        rows[0]['actual_joint_speed'][3] = .0096
+        rows[3]['actual_joint_speed'][5] = -.0096
+    elif damage == 'target':
+        rows[1]['target_joint_speed'][0] = .001
+    elif damage == 'large':
+        rows[1]['actual_joint_speed'][1] = .011
+    else:
+        rows[3]['actual_joint_pose'][0] += .0011
+    c.get_kin_data = AsyncMock(side_effect=rows)
+    r = await collect(settings, c)
+    assert not r['complete'] and not c.write_calls
+    assert r['error'].startswith('survey_stationarity_')
+
+
 async def test_feedback_fk_mismatch_ends_after_single_query(settings):
     c=JacobianClient();c.kin_data['actual_tcp_pose']['x']+=.002
     r=await collect(settings,c)
@@ -189,10 +227,13 @@ async def test_timeout_stubborn_read_never_waits_for_remote_cancel(settings,monk
         except asyncio.CancelledError:await release.wait()
         return 100
     setattr(c,method,stuck)
+    from time import perf_counter_ns
+    monkeypatch.setattr(original,'monotonic_ns',perf_counter_ns)
     monkeypatch.setattr(original,'READ_TIMEOUT_S',.01)
     try:
         r=await asyncio.wait_for(collect(settings,c),.3)
         assert not r['complete'] and r['pending_remote_result_unknown']
+        assert r['calls'][-1]['method'] == method
         frozen=json.dumps(r,sort_keys=True)
         release.set();await asyncio.sleep(.02)
         assert json.dumps(r,sort_keys=True)==frozen
@@ -233,6 +274,7 @@ async def test_old_query_policy_does_not_allow_new_read_method():
 
 async def test_analysis_cannot_mark_complete_after_total_budget(settings,monkeypatch):
     clock=[0]
+    advance_samples(monkeypatch, clock)
     monkeypatch.setattr(original,'monotonic_ns',lambda:clock[0])
     old=survey._finish_analysis
     def slow(*args):

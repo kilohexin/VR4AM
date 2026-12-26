@@ -20,6 +20,15 @@ def deny(event,args):
         event=='import' and args[0].split('.')[0]=='lebai_sdk'):
         raise AssertionError('no socket or native SDK in offline tests')
 sys.addaudithook(deny)
+if sys.argv[1:2]==['--v11-package']:
+    # Run the assembled control code in this process, never the live launcher.
+    package=Path(sys.argv[2]).resolve(strict=True)
+    if (package.parent!=(ROOT/'web/.tmp').resolve() or not package.name.startswith('field200-')
+            or not (package/'backend/app/v11/field_session.py').is_file()):
+        raise ValueError('expected local V1.1 package')
+    sys.path.insert(0,str(package/'backend'))
+    os.environ['FIELD_TEST_PACKAGE']=str(package)
+    del sys.argv[1:3]
 import pytest
 
 targets = sys.argv[1:] or [

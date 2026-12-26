@@ -672,7 +672,7 @@ describe('XR render-loop handoff', () => {
     await (SimulationScene.prototype.stopXR as Function).call(scene);
 
     expect(setAnimationLoop).toHaveBeenCalledWith(null);
-    expect(setSession).toHaveBeenCalledWith(null);
+    expect(setSession).not.toHaveBeenCalled();
     expect(setVisible).toHaveBeenCalledWith(false);
     expect(setHintsVisible).toHaveBeenCalledWith(false);
     expect(endSession).toHaveBeenCalledOnce();
@@ -695,8 +695,8 @@ describe('XR render-loop handoff', () => {
     expect(scene.lastFrameMs).toBe(Number.NEGATIVE_INFINITY);
   });
 
-  it('restores the desktop animation loop when clearing the XR session rejects', async () => {
-    const setSession = vi.fn().mockRejectedValue(new DOMException('raw setSession failure'));
+  it('restores the desktop animation loop if the renderer never signals sessionend', async () => {
+    const xr = {isPresenting: true, addEventListener: vi.fn(), removeEventListener: vi.fn()};
     const setAnimationLoop = vi.fn();
     const request = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(88);
     const animate = vi.fn();
@@ -713,7 +713,7 @@ describe('XR render-loop handoff', () => {
       sequence: 52,
       lastFrameMs: 1_024,
       animate,
-      renderer: {xr: {setSession}, setAnimationLoop},
+      renderer: {xr, setAnimationLoop},
       vrSafetyPanel: {setVisible},
       controllerHints: {setVisible: setHintsVisible},
       workspacePlacement: {endSession},
@@ -721,7 +721,16 @@ describe('XR render-loop handoff', () => {
       targetMarker: new THREE.Group(),
     };
 
-    await expect((SimulationScene.prototype.stopXR as Function).call(scene)).rejects.toThrow();
+    vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout']});
+    try {
+      const stopped = expect((SimulationScene.prototype.stopXR as Function).call(scene))
+        .rejects.toThrow('XR renderer did not finish teardown');
+      await vi.advanceTimersByTimeAsync(3000);
+      await stopped;
+      expect(xr.removeEventListener).toHaveBeenCalledWith('sessionend', xr.addEventListener.mock.calls[0][1]);
+    } finally {
+      vi.useRealTimers();
+    }
 
     expect(setAnimationLoop).toHaveBeenCalledWith(null);
     expect(setVisible).toHaveBeenCalledWith(false);

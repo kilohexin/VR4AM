@@ -70,6 +70,21 @@ async def context(tmp_path,monkeypatch):
     return entry,plan,kw,client
 
 
+async def test_window_evidence_is_recomputed_at_import(context):
+    e,p,_,_=context
+    path=p['reference_survey']
+    report=json.loads(path.read_bytes())
+    frames=[row['raw'] for row in report['calls'] if row['method']=='get_kin_data']
+    frames[-1]['actual_joint_speed'][5]=report['final']['qd'][5]=.009587379924285258
+    report['stationarity'].update(nonzero_frames=1,peak_radps=.009587379924285258)
+    path.write_text(json.dumps(report))
+    e._reference(path,p['settings'])
+    frames[0]['actual_joint_speed'][5]=.009587379924285258
+    path.write_text(json.dumps(report))
+    with pytest.raises(ValueError,match='native_jog_reference_evidence_rejected'):
+        e._reference(path,p['settings'])
+
+
 async def test_default_preview_does_not_reserve_or_initialize(context,monkeypatch,capsys):
     e,p,_,_=context
     monkeypatch.setattr(e,'execute',AsyncMock(side_effect=AssertionError('preview only')))

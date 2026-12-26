@@ -94,6 +94,10 @@ def prepare(config, output, *, expires=None, survey='fk-ik'):
 
 
 def preview(plan):
+    from app.commissioning import readonly_kinematics as base
+    stationary = dict(max_joint_span_rad=base.STILL_DRIFT_RAD, min_span_ms=base.STILL_MIN_SPAN_MS,
+                      max_nonzero_frames=1, max_peak_radps=base.STILL_PEAK_RADPS,
+                      frames=4, target_speed_required_zero=True)
     if profile(plan) == 'jog-jacobian':
         from app.commissioning.readonly_jog_jacobian import READ_METHODS, MAX_CALLS, PERTURBATION_RAD
         return dict(schema=1, scope='one_readonly_jog_jacobian_no_robot_writes',mode='readonly',
@@ -102,6 +106,7 @@ def preview(plan):
             authorization_expires_utc=plan['authorization_expires_utc'],
             allowed_queries=list(READ_METHODS),allowed_writes=[],max_connections=1,
             max_total_calls_including_connect=MAX_CALLS,max_fk_calls=13,max_ik_calls=0,
+            stationarity=dict(stationary, frames_with_retained_motion_id=2),
             joint_perturbation_rad=PERTURBATION_RAD,perturbations_executed=False,
             allowed_raw_states=['IDLE','PAUSED'],max_motion_state_calls=2,
             running_motion_policy='zero_or_positive_u32_with_explicit_FINISHED',
@@ -120,6 +125,7 @@ def preview(plan):
                 authorization_expires_utc=plan['authorization_expires_utc'],
                 allowed_queries=list(READ_METHODS), allowed_writes=[], max_connections=1,
                 max_total_calls_including_connect=MAX_CALLS, max_fk_calls=4, max_ik_calls=1,
+                stationarity=stationary,
                 computational_target=dict(axis='z', distance_m=computational_distance(plan['settings']), executed=False),
                 allowed_raw_states=['IDLE', 'PAUSED'], motion_authorized=False,
                 hardware_stop_verified=False, automatic_retry=False, automatic_resume=False,

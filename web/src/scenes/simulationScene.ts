@@ -316,10 +316,26 @@ export class SimulationScene {
   }
 
   async stopXR(): Promise<void> {
-    this.renderer.setAnimationLoop(null);
+    const xr = this.renderer.xr;
     try {
-      await this.renderer.xr.setSession(null);
+      // The controller revokes input immediately. Three still needs the old session
+      // in its native 'end' handler to release the projection layer and GL binding.
+      if (xr.isPresenting) {
+        await new Promise<void>((resolve, reject) => {
+          const ended = () => {
+            clearTimeout(timer);
+            xr.removeEventListener('sessionend', ended);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            xr.removeEventListener('sessionend', ended);
+            reject(new Error('XR renderer did not finish teardown'));
+          }, 3000);
+          xr.addEventListener('sessionend', ended);
+        });
+      }
     } finally {
+      this.renderer.setAnimationLoop(null);
       if (this.arPreview) this.stopArPreview();
       this.workspacePlacement.endSession();
       this.robotVisualRoot.position.set(0, 0, 0);

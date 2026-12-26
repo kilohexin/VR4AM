@@ -244,6 +244,7 @@ it.each([
     grip: false,
     trigger: 0,
     trackingValid: true,
+    thumbstickPressed: false,
     armButton: false,
     stopButton: false,
     questFaceButtonsSupported: false,

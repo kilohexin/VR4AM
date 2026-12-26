@@ -20,7 +20,7 @@ from app.schemas.messages import Pose
 
 READ_METHODS = ('is_connected', 'get_robot_state', 'get_estop_reason',
     'get_running_motion', 'get_motion_state', 'get_kin_data', 'get_tcp', 'get_velocity_factor', 'kinematics_forward')
-MAX_CALLS = 29  # 27 base calls, plus at most one retained-ID query per observation.
+MAX_CALLS = 29  # 27 base, plus two extra samples or two retained-ID lookups.
 PERTURBATION_RAD = .001
 
 
@@ -44,7 +44,7 @@ def new_report(*, simulation):
         joint_perturbation_rad=PERTURBATION_RAD, event_clock='time.monotonic_ns')
 
 
-async def _observe(client, calls, settings):
+async def _observe(client, calls, settings, *, initial):
     async def read(name, *args):
         return await calls.call(name, lambda: getattr(client, name)(*args))
     state = base._state(await read('get_robot_state'))
@@ -58,14 +58,12 @@ async def _observe(client, calls, settings):
         motion_state = await read('get_motion_state', running)
         if type(motion_state) is not str or motion_state != 'FINISHED':
             raise base.SurveyError('jog_survey_running_motion_not_finished')
-    raw = await read('get_kin_data')
+    raw = await base.read_stationary_feedback(read, calls, settings, initial=initial, retained=bool(running))
     if not isinstance(raw, dict):
         raise base.SurveyError('jog_survey_invalid_kinematics')
     q = joint_vector(raw.get('actual_joint_pose'), 'actual_joint_pose')
     qd = joint_vector(raw.get('actual_joint_speed'), 'actual_joint_speed')
     qdd = joint_vector(raw.get('actual_joint_acc'), 'actual_joint_acc')
-    if any(v != 0 for v in qd) or max(map(abs, qdd)) > settings.control.max_joint_acceleration_radps2:
-        raise base.SurveyError('jog_survey_reported_motion')
     actual = pose_from_lebai(raw.get('actual_tcp_pose'))
     tool = pose_from_lebai(await read('get_tcp'))
     expected = pose_from_lebai(asdict(settings.expected_tcp))
@@ -127,7 +125,7 @@ async def collect(settings, factory, admit, report):
             raise base.SurveyError('jog_survey_capability_missing')
         if await calls.call('is_connected',client.is_connected) is not True:
             raise base.SurveyError('jog_survey_not_connected')
-        initial = report['initial'] = await _observe(client,calls,settings)
+        initial = report['initial'] = await _observe(client,calls,settings,initial=True)
         points = _query_points(initial,settings)
         for role,q in points:
             raw = await calls.call('kinematics_forward',lambda q=q:client.kinematics_forward(list(q)))
@@ -139,7 +137,8 @@ async def collect(settings, factory, admit, report):
                 if not base._agree(pose,Pose.model_validate(initial['tcp'])):
                     raise base.SurveyError('jog_survey_fk_feedback_mismatch')
                 report['feedback_fk_consistent'] = True
-        final = report['final'] = await _observe(client,calls,settings)
+        await base._space_samples(.21)
+        final = report['final'] = await _observe(client,calls,settings,initial=False)
         tool_error = base._pose_error(Pose.model_validate(initial['tcp_setting']),Pose.model_validate(final['tcp_setting']))
         if (initial['state'] != final['state'] or initial['running_motion'] != final['running_motion']
                 or initial['velocity_factor'] != final['velocity_factor']

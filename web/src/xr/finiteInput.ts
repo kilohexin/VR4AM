@@ -45,6 +45,7 @@ export class FiniteXRInput {
  private realClawPreview:{direction:-1|1;baseline:number;target:number;stamp:number}|null=null;
  private realClawCommitted:number|null=null;
  private realClawReleaseAt:number|null=null;
+ private waitingClawFeedback=false;
  private poseFollowing=false;private poseGripDown=true;
  private graspButtonDown=true;
  private sweepAnchor:{p:Vec3;reach:number;height:number;lastHeading:number;turn:number}|null=null;
@@ -89,7 +90,7 @@ export class FiniteXRInput {
   this.buttonClaw=true;
   if(this.state?.backend==='LEBAI'&&this.state.finite_position?.grasp_pose!=null){
    const preview=this.realClawPreview;
-   if(!tracked||preview&&this.realClawReleaseAt===null&&direction!==0&&direction!==preview.direction){
+   if(!tracked||this.waitingClawFeedback&&direction!==0||preview&&this.realClawReleaseAt===null&&direction!==0&&direction!==preview.direction){
     this.cancelRealClawPreview();
    }else if(preview&&direction===0&&this.clawDirection!==0){
     this.realClawReleaseAt??=stamp;
@@ -146,7 +147,13 @@ export class FiniteXRInput {
    this.position.release();this.anchor=null;this.gesture.reset();this.mustRelease=true;return;
   }
   if(!feedbackFresh){
-   this.cancelRealClawPreview();
+   // Only the local preview may bridge a delayed state message. Never
+   // commit on stale feedback or carry a release into another gesture.
+   if(realGrasp&&t>=this.receivedAt&&t-this.receivedAt<250&&!frame.right.grip
+      &&rightTrigger<.65&&!this.sweepAnchor&&!this.wristFollowing
+      &&s.robot_state==='IDLE'&&s.finite_position?.phase==='ready'){
+    this.applyRealClawPreview(s.gripper,t,true,false);
+   }else this.cancelRealClawPreview();
    if(realSweep&&(this.sweepAnchor||realGrasp&&this.wristFollowing)){
     // Status delivery can lag behind fresh XR input. Continue only the
     // existing gesture; entry and progress still require fresh SDK feedback.
@@ -299,11 +306,12 @@ export class FiniteXRInput {
   }
  }
  private cancelRealClawPreview():void {
+  this.waitingClawFeedback=false;
   this.realClawPreview=null;
   this.realClawReleaseAt=null;
   this.realClawNeutralSeen=false;
  }
- private applyRealClawPreview(actual:number,now:number,eligible:boolean):void {
+ private applyRealClawPreview(actual:number,now:number,eligible:boolean,canCommit=true):void {
   const stamp=this.realClawReleaseAt??this.clawInputAt;
   if(!eligible||this.pending||!this.realClawButtonsValid||!(now>=stamp&&now-stamp<100)){
    this.cancelRealClawPreview();
@@ -327,6 +335,7 @@ export class FiniteXRInput {
   preview.target=Math.max(0,Math.min(1,preview.target+preview.direction*elapsed*REAL_CLAW_RATE/1000));
   preview.stamp=stamp;
   if(direction!==0)return;
+  if(!canCommit){this.waitingClawFeedback=true;return;}
   this.cancelRealClawPreview();
   this.realClawNeutralSeen=this.clawDirection===0;
   const value=Math.round(preview.target*100)/100;
