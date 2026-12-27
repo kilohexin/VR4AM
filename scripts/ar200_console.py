@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -79,6 +80,70 @@ def require(ok,why):
         raise ValueError(why)
 
 
+def status(*parts):
+    # Losing the terminal must never interrupt the normal shutdown handshake.
+    try:
+        print(*parts,flush=True)
+    except (OSError,ValueError):
+        pass
+
+
+@contextmanager
+def waiting(label):
+    """Report blocking local checks without polling the device or changing timeouts."""
+    started=time.monotonic()
+    done=threading.Event()
+    def tick():
+        while not done.wait(5):
+            status(f'  {label}，已等待 {time.monotonic()-started:.0f} 秒…')
+    try:
+        threading.Thread(target=tick,daemon=True).start()
+    except RuntimeError:
+        pass  # Progress output is optional. In particular, never skip backend.wait.
+    try:
+        yield
+    finally:
+        done.set()
+
+
+def log_hint(name,text):
+    """Print only recognised symptoms, never an SDK traceback or key material."""
+    port='8446' if name=='https.log' else '8769'
+    if 'WinError 64' in text and 'Accept failed on a socket' in text:
+        return '8769 接收连接失败（WinError 64）。检查 backend.log 中监听后的报错，核对本机回环网络及安全软件记录。'
+    if 'pwsh.exe' in text and 'ENOENT' in text:
+        return '找不到 PowerShell 7（pwsh.exe）。检查安装路径和启动器的备用路径，Windows PowerShell 5 不能替代。'
+    if any(code in text for code in ('EADDRINUSE','10048','address already in use','already in use by another')):
+        return f'{port} 端口被占用。用 netstat -ano 查监听 PID，在任务管理器核对进程，勿强杀控制程序。'
+    if 'EADDRNOTAVAIL' in text or 'Object.values(networkInterfaces())' in text:
+        return '所选地址可能已失效。用 ipconfig 核对电脑当前 Wi-Fi 地址和头显网络。'
+    if 'EACCES' in text or 'WinError 10013' in text:
+        return f'访问被拒绝。检查 {port} 的系统保留端口和安全软件记录。'
+    if 'sdk_timeout:get_motion_state' in text:
+        return 'get_motion_state 读取超时，状态未知。核对控制器状态和设备网络，勿复位或重试。'
+    if 'ECONNREFUSED' in text and '8769' in text:
+        return '网页访问本机 8769 被拒绝。核对 backend.log 中的后端退出或监听异常。'
+    if 'ERR_MODULE_NOT_FOUND' in text or 'MODULE_NOT_FOUND' in text:
+        return '网页依赖缺失。核对 Node 和 web/node_modules 中的 Vite 安装。'
+    return ''
+
+
+def report_problem(d,problem):
+    status('【启动或运行中断】',problem)
+    status('本轮记录目录',d)
+    for name in ('backend.log','https.log'):
+        try:
+            with (d/name).open('rb') as log:
+                log.seek(max(0,log.seek(0,2)-32768))
+                hint=log_hint(name,log.read().decode('utf8','replace'))
+        except OSError:
+            continue
+        if hint:
+            status('排查',name,hint)
+            return
+    status('排查　日志未定位具体原因。先看 backend.log 的 8769 监听和身份请求，再看 https.log 的 8446 证书及监听记录。')
+
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -112,8 +177,9 @@ def check_https():
     result=subprocess.run([NODE,APP/'web/scripts/ar60Proxy.mjs'],cwd=APP,
         env=proxy_env(),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,timeout=40)
-    require(result.returncode==0 and b' verified' in result.stdout,
-            '本地 HTTPS 自检失败，请检查 Node、PowerShell 7、Vite 和网页文件。尚未开始设备预检。')
+    if result.returncode or b' verified' not in result.stdout:
+        hint=log_hint('https.log',result.stdout.decode('utf8','replace'))
+        raise ValueError('本地 HTTPS 自检失败，尚未开始设备预检。'+(hint or '请检查 Node、PowerShell 7、Vite 和网页文件。'))
     print('本地 HTTPS 自检通过，临时端口已关闭。')
 
 
@@ -122,12 +188,32 @@ def cmd(name):
 
 
 def check():
-    require(capture(cmd('check_ar60_release.py')+['--release-id'])==RELEASE,'独立包版本不符')
-    require(capture(cmd('local_rpc_connections.py'))=='0','已有机器人连接，请先核对占用')
-    require(NODE.is_file(),'找不到 Node')
-    table=subprocess.check_output(['netstat.exe','-ano','-p','TCP'],cwd=APP,timeout=5).decode('ascii','ignore')
-    require(not any(len(x)>3 and x[3]=='LISTENING' and x[1].split(':')[-1] in ('8769','8446')
-                    for x in map(str.split,table.splitlines())), '8769 或 8446 已被占用')
+    step='核对冻结包文件，请检查本机运行包及 Python 环境'
+    try:
+        require(capture(cmd('check_ar60_release.py')+['--release-id'])==RELEASE,
+                '独立包版本不符，请核对启动目录和版本号，勿混用旧包。')
+        step='读取本机 3031 设备连接表，请检查 netstat 是否可用'
+        rpc=capture(cmd('local_rpc_connections.py'))
+        require(NODE.is_file(),f'找不到 Node，请核对 {NODE}')
+        step='检查本机监听端口，请检查 netstat 是否可用'
+        table=subprocess.check_output(['netstat.exe','-ano','-p','TCP'],cwd=APP,timeout=5).decode('ascii','ignore')
+    except (OSError,subprocess.SubprocessError) as e:
+        raise ValueError(f'本机检查失败或超时。{step}。') from e
+    busy=[]
+    for row in map(str.split,table.splitlines()):
+        if len(row)<4:
+            continue
+        local,remote=row[1].split(':')[-1],row[2].split(':')[-1]
+        pid=row[4] if len(row)>4 and row[4].isdigit() else '未知'
+        if row[3]=='LISTENING' and local in ('8769','8446'):
+            busy.append(f'本机 {local} 已被占用（PID {pid}）')
+        if rpc!='0' and row[3]=='ESTABLISHED' and remote=='3031':
+            busy.append(f'本机已有到远端 3031 的连接（PID {pid}）')
+    # The earlier RPC check remains authoritative even if the owner just exited.
+    if rpc!='0' and not any('远端 3031' in item for item in busy):
+        busy.append('首次检查发现远端 3031 连接，复查未取得 PID')
+    if busy:
+        raise ValueError('，'.join(busy)+'。请在任务管理器「详细信息」核对 PID，确认停稳后从原控制端正常退出，勿强杀进程。')
 
 
 def files():
@@ -228,9 +314,12 @@ def manual():
     print('仅限同一操作者和同一浏览器。正常断开后保留设备连接，可刷新再连接，每次重新解锁。')
     print('按 Q 结束本轮。现场条件改变请立即结束。请确认预检全程静止、无异常，授权本轮使用。')
     consent('AR200')
-    check()
+    status('[1/5] 已收到 AR200，复核冻结包、设备连接占用和 8769 / 8446 端口。')
+    status('本轮记录目录',d)
+    with waiting('正在核对本机版本与端口'):
+        check()
     args=argv+['--approved-preview',path,'--expected-preview-sha256',sha(path),'--confirm',V11_CONFIRM,'--execute']
-    print('启动期间请保持控制台打开，未显示就绪前请勿连接。')
+    status('请保持窗口打开，等本机 HTTPS 自检就绪后再连接头显。')
     supervise(d,args,lan)
 
 
@@ -239,23 +328,42 @@ def verify_backend(d,backend):
     opener=build_opener(ProxyHandler({}))
     # 先等 uvicorn 自己打印监听并让监听稳定下来再连：刚绑定就接入的连接会让 proactor 的
     # accept 报 WinError 64，而 CPython 随后直接关掉监听 socket，后端从此不再接受连接。
-    deadline=time.monotonic()+30
-    while time.monotonic()<deadline:
-        require(backend.poll() is None,'后端退出，请查看本轮 backend.log')
-        if 'Uvicorn running on' in (d/'backend.log').read_text(encoding='utf8',errors='replace'):
-            time.sleep(2.)
-            break
-        time.sleep(.2)
-    else:
-        raise ValueError('后端未就绪，请保留现场并核对进程')
-    with opener.open('http://127.0.0.1:8769/control/identity',timeout=5) as f:
-        identity=json.load(f)
+    status(f'[2/5] 后端 PID {backend.pid}，等待本机 8769 监听，最长 30 秒。')
+    with waiting('等待 8769 监听，详见 backend.log'):
+        deadline=time.monotonic()+30
+        while time.monotonic()<deadline:
+            code=backend.poll()
+            require(code is None,f'后端在监听 8769 前退出，退出码 {code}，请查看 backend.log。')
+            if 'Uvicorn running on' in (d/'backend.log').read_text(encoding='utf8',errors='replace'):
+                break
+            time.sleep(.2)
+        else:
+            raise ValueError('30 秒内未看到 8769 监听记录。请检查 backend.log 的应用初始化和绑定信息。')
+    status('[3/5] 后端已报告监听。等待 2 秒后核对版本及会话状态，请求超时为 5 秒。')
+    time.sleep(2.)
+    try:
+        with opener.open('http://127.0.0.1:8769/control/identity',timeout=5) as f:
+            identity=json.load(f)
+    except OSError as e:
+        reason=getattr(e,'reason',e)
+        detail='等待响应超时' if isinstance(reason,TimeoutError) else (
+            '连接被拒绝' if isinstance(reason,ConnectionRefusedError) else type(e).__name__)
+        raise ValueError(f'8769 身份请求失败（{detail}）。请核对 backend.log 中的监听和 /control/identity 响应。') from e
+    except ValueError as e:
+        raise ValueError('8769 未返回有效的身份信息。请核对本机后端和端口。') from e
+    require(isinstance(identity,dict) and all(k in identity for k in (
+            'ar60_release_id','lead_profile','browser_rejoin','extended_j1_limit_rad',
+            'stop_verification_ms','plan_period_ms','session_owned','kinematics_subscription',
+            'latched_fault','control_fault')),'8769 返回的身份字段不完整，请核对后端版本。')
+    require(not identity['latched_fault'] and not identity['control_fault'],
+            '后端报告故障。请确认现场静止，保留记录，勿复位或重试。')
+    require(not identity['session_owned'],'控制权已被占用。请检查头显中原控制标签页和连接状态。')
     require(identity['ar60_release_id']==RELEASE and identity['lead_profile']==PROFILE
             and identity['browser_rejoin']==REJOIN
             and identity['extended_j1_limit_rad']==J1_CAP
             and identity['stop_verification_ms']==1000 and identity['plan_period_ms']==100
-            and not identity['session_owned'] and not identity['kinematics_subscription']
-            and not identity['latched_fault'] and not identity['control_fault'],'后端身份或占用异常')
+            and not identity['kinematics_subscription'],'后端版本或参数不符，请核对冻结包 '+RELEASE[:12]+'。')
+    status('[4/5] 后端核验通过，启动 8446 网页、生成证书并进行本机 HTTPS 自检。')
 
 
 def start_proxy(d,lan):
@@ -266,15 +374,23 @@ def start_proxy(d,lan):
 
 def wait_console(d,backend,proxy,lan):
     import msvcrt
-    print('网页 PID',proxy.pid)
-    for _ in range(100):
-        require(proxy.poll() is None and backend.poll() is None,'启动中断，请核对记录及进程')
-        if b' verified' in (d/'https.log').read_bytes():
-            print(f'本机 HTTPS 自检就绪 https://{lan}:8446/  请及时连接，保持此窗口打开。')
+    status(f'  网页 PID {proxy.pid}，等待上限约 20 秒，详见 https.log。')
+    started=time.monotonic()
+    for i in range(100):
+        code=proxy.poll()
+        require(code is None,f'8446 网页进程退出，退出码 {code}。请检查 https.log。')
+        require(backend.poll() is None,'网页启动时 8769 后端已退出，请检查 backend.log。')
+        log=(d/'https.log').read_bytes()
+        if b' verified' in log:
+            status(f'[5/5] 本机 HTTPS 自检就绪 https://{lan}:8446/  请用同一网络的头显打开，保持此窗口开启。')
             break
+        if i and i%25==0:
+            phase='已监听，等待本机 HTTPS 响应' if b' listening ' in log else '等待网页进程报告监听'
+            status(f'  8446 {phase}，已等待 {time.monotonic()-started:.0f} 秒…')
         time.sleep(.2)
     else:
-        raise ValueError('网页未就绪，请核对记录及进程')
+        raise ValueError('8446 自检超时。'+('已报告监听，请核对证书和本机 HTTPS 响应。'
+                         if b' listening ' in log else '未看到监听记录，请检查网络地址和网页依赖。'))
     print('仅退出 AR 不会释放网页占用。正常断开后，同一浏览器可刷新再连接。结束时先断开，再在此按 Q。')
     while backend.poll() is None:
         require(proxy.poll() is None,'网页服务已退出，正在结束本轮')
@@ -299,11 +415,14 @@ def verify_close(state,code):
 
 
 def supervise(d,args,lan):
-    with (d/'backend.log').open('xb') as log:
-        backend=subprocess.Popen(args,cwd=APP,stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT)
+    status('  端口检查通过，正在创建后端进程…')
+    try:
+        with (d/'backend.log').open('xb') as log:
+            backend=subprocess.Popen(args,cwd=APP,stdin=subprocess.PIPE,stdout=log,stderr=subprocess.STDOUT)
+    except OSError as e:
+        raise ValueError(f'创建后端失败（{type(e).__name__}），请检查冻结包 Python 和记录目录写权限 {d}') from e
     proxy=problem=None
     try:
-        print('后端 PID',backend.pid)
         verify_backend(d,backend)
         proxy=start_proxy(d,lan)
         wait_console(d,backend,proxy,lan)
@@ -314,8 +433,12 @@ def supervise(d,args,lan):
         # startup. Never force-kill the control process or silently relaunch it.
         backend.stdin.close()
         try:
+            if problem is not None:
+                report_problem(d,problem)
+            status('【收尾】已请求后端退出，最多等待 40 秒。请勿关窗或重复启动。')
             try:
-                code=backend.wait(timeout=40)
+                with waiting('等待后端退出'):
+                    code=backend.wait(timeout=40)
             except subprocess.TimeoutExpired as e:
                 raise ValueError(f'后端 PID {backend.pid} 未确认退出。请核对设备和进程，勿重新启动。') from e
         finally:
@@ -332,8 +455,6 @@ def supervise(d,args,lan):
         require(isinstance(state,dict),'退出记录格式异常')
         verify_close(state,code)
     except (OSError,ValueError,subprocess.SubprocessError) as e:
-        if problem is not None:
-            print('启动或运行异常',problem)
         raise ValueError(f'未能核实完整收尾，请确认设备静止，勿重试。记录目录 {d}。{e}') from e
     if problem is not None:
         print('退出记录完整，设备连接已释放，请目视确认停稳。')

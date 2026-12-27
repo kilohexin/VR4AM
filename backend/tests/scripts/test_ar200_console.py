@@ -120,3 +120,125 @@ def test_console_shutdown_checks_evidence_and_closes_both_pipes(tmp_path,monkeyp
     else:
         console.supervise(tmp_path,[],None)
     assert order==['backend','https']
+
+
+@pytest.mark.parametrize('port,state,rpc',[
+    (8769,'LISTENING','0'),(8446,'LISTENING','0'),(3031,'ESTABLISHED','1')])
+def test_busy_port_names_owner_without_printing_remote(monkeypatch,port,state,rpc):
+    monkeypatch.setattr(console,'capture',lambda cmd:rpc if 'local_rpc' in str(cmd) else console.RELEASE)
+    monkeypatch.setattr(console,'NODE',console.ROOT/'AR200-start.cmd')
+    local,remote=(57000,3031) if port==3031 else (port,0)
+    row=f'TCP 127.0.0.1:{local} 10.55.66.77:{remote} {state} 4121'
+    monkeypatch.setattr(console.subprocess,'check_output',lambda *a,**kw:row.encode())
+    with pytest.raises(ValueError) as error:
+        console.check()
+    text=str(error.value)
+    assert str(port) in text and 'PID 4121' in text and '任务管理器' in text
+    assert '10.55.66.77' not in text
+
+
+@pytest.mark.parametrize('log,contents,expected',[
+    ('backend.log','Accept failed on a socket\n[WinError 64]',('8769','WinError 64')),
+    ('https.log','Error: spawnSync pwsh.exe ENOENT',('PowerShell 7','pwsh.exe')),
+    ('https.log','Error: listen EADDRINUSE',('8446','占用')),
+    ('https.log','Error: listen EADDRNOTAVAIL',('地址','Wi-Fi')),
+    ('backend.log','sdk_timeout:get_motion_state',('get_motion_state','控制器')),
+    ('backend.log','unknown',('backend.log','未定位')),
+])
+def test_diagnose_exit_before_waiting_for_cleanup(tmp_path,monkeypatch,capsys,log,contents,expected):
+    class Child:
+        pid=100
+        def close(self): pass
+        def wait(self,timeout):
+            out=capsys.readouterr().out
+            assert all(token in out for token in expected)
+            assert 'secret-token' not in out and '排查' in out
+            raise console.subprocess.TimeoutExpired('mock',timeout)
+    child=Child()
+    child.stdin=child
+    monkeypatch.setattr(console.subprocess,'Popen',lambda *a,**kw:child)
+    def failure(*args):
+        (tmp_path/log).write_text(contents+' secret-token',encoding='utf8')
+        raise ValueError('启动中断')
+    monkeypatch.setattr(console,'verify_backend',failure if log=='backend.log' else lambda *a:None)
+    monkeypatch.setattr(console,'start_proxy',failure)
+    with pytest.raises(ValueError,match='未确认退出'):
+        console.supervise(tmp_path,[],None)
+
+
+def test_proxy_wait_does_not_announce_ready_early(tmp_path,monkeypatch,capsys):
+    import msvcrt
+    class Child:
+        pid=42
+        def poll(self):return None
+    (tmp_path/'https.log').write_bytes(b'listening')
+    monkeypatch.setattr(console.time,'sleep',lambda _:None)
+    monkeypatch.setattr(msvcrt,'kbhit',lambda:pytest.fail('not ready'))
+    with pytest.raises(ValueError,match='8446'):
+        console.wait_console(tmp_path,Child(),Child(),'127.0.0.1')
+    out=capsys.readouterr().out
+    assert '已等待' in out and '自检就绪' not in out
+
+
+@pytest.mark.parametrize('failure,expected',[
+    (None,None),('timeout','等待响应超时'),('owned','控制权已被占用'),
+    ('fault','后端报告故障'),('wrong_version','后端版本或参数不符')])
+def test_manual_stages_use_one_backend_check_and_wait_for_verified(tmp_path,monkeypatch,capsys,failure,expected):
+    import io,json,msvcrt,urllib.request
+    from types import SimpleNamespace
+    child=SimpleNamespace(pid=123,poll=lambda:None)
+    identity=dict(ar60_release_id=console.RELEASE,lead_profile=console.PROFILE,
+        browser_rejoin=console.REJOIN,extended_j1_limit_rad=.50,stop_verification_ms=1000,
+        plan_period_ms=100,session_owned=failure=='owned',kinematics_subscription=False,
+        latched_fault='stop_unverified' if failure=='fault' else None,control_fault=None)
+    if failure=='wrong_version':
+        identity['ar60_release_id']='old'
+    hits=[]
+    def read(url,timeout):
+        hits.append((url,timeout))
+        if failure=='timeout':
+            raise TimeoutError()
+        return io.BytesIO(json.dumps(identity).encode())
+    monkeypatch.setattr(urllib.request,'build_opener',lambda *a:SimpleNamespace(open=read))
+    monkeypatch.setattr(console,'APP',tmp_path)
+    monkeypatch.setattr(console.sys,'stdin',SimpleNamespace(isatty=lambda:True))
+    monkeypatch.setattr(console,'check',lambda:None)
+    monkeypatch.setattr(console,'files',lambda:({},None))
+    monkeypatch.setattr(console,'choose_lan',lambda:'127.0.0.1')
+    monkeypatch.setattr(console,'check_https',lambda:None)
+    monkeypatch.setattr(console,'read_once',lambda *a:None)
+    monkeypatch.setattr(console,'review',lambda *a:([],console.ROOT/'AR200-start.cmd'))
+    monkeypatch.setattr(console,'consent',lambda text:print('confirmed',text))
+    monkeypatch.setattr(console.time,'sleep',lambda _:None)
+    monkeypatch.setattr(msvcrt,'kbhit',lambda:True)
+    monkeypatch.setattr(msvcrt,'getwch',lambda:'Q')
+    def mock_supervise(d,args,lan):
+        (d/'backend.log').write_text('Uvicorn running on')
+        (d/'https.log').write_bytes(b' verified')
+        console.verify_backend(d,child)
+        console.wait_console(d,child,child,lan)
+    monkeypatch.setattr(console,'supervise',mock_supervise)
+    if expected:
+        with pytest.raises(ValueError,match=expected):
+            console.manual()
+    else:
+        console.manual()
+    out=capsys.readouterr().out.split('confirmed AR200')[1]
+    if expected:
+        assert '[3/5]' in out and '[4/5]' not in out and '[5/5]' not in out
+    else:
+        markers=[out.index(f'[{i}/5]') for i in range(1,6)]
+        assert markers==sorted(markers) and 'https://127.0.0.1:8446/' in out[markers[-1]:]
+    assert hits==[('http://127.0.0.1:8769/control/identity',5)]
+
+
+def test_timeout_waiting_for_backend_never_probes_before_listening(tmp_path,monkeypatch,capsys):
+    from types import SimpleNamespace
+    (tmp_path/'backend.log').write_text('Waiting for application startup.')
+    clock=[0.]
+    monkeypatch.setattr(console.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(console.time,'sleep',lambda seconds:clock.__setitem__(0,clock[0]+seconds))
+    with pytest.raises(ValueError,match='30 秒内未看到 8769'):
+        console.verify_backend(tmp_path,SimpleNamespace(pid=321,poll=lambda:None))
+    assert '[3/5]' not in capsys.readouterr().out
+    assert 30<=clock[0]<30.3
