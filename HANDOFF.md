@@ -1,6 +1,10 @@
 # VR4Arm 开发交接
 
-**GitHub 留档**　仓库 [kilohexin/VR4AM](https://github.com/kilohexin/VR4AM/tree/codex/ar60-continuity)，分支 `codex/ar60-continuity`。本次冻结提交标题为 `Freeze V1.1 AR200 console and verified browser rejoin (aa26b2688422)`，父提交 `88b1231` 为历史记录。运行包标识与 Git 提交号分别核对。源码恢复见[重建说明](docs/v11-console-rejoin.md#从本次归档恢复网页)。不要按文件夹时间选择版本，或把历史启动材料用于新会话。
+**GitHub 留档**　使用 [kilohexin/VR4AM · codex/ar60-continuity](https://github.com/kilohexin/VR4AM/tree/codex/ar60-continuity) 分支。本次启动器和故障诊断提交为 [552c235](https://github.com/kilohexin/VR4AM/commit/552c23510a69d013749f7cd737b6c987d0ef8082)，随后单独更新本交接文档。控制程序仍以 [b4106e4](https://github.com/kilohexin/VR4AM/commit/b4106e420db5d33b0c86c8f0fa4234847ae3ea06) 为冻结基准，运行包标识不变。使用包含启动器更新的分支版本，勿按文件夹时间选择。源码恢复见[重建说明](docs/v11-console-rejoin.md#从本次归档恢复网页)。
+
+**启动排查**　输入 `AR200` 后按[五步提示](docs/v11-console-rejoin.md#输入-ar200-后看哪一行)查看进度。只有 `[5/5]` 表示本机 HTTPS 就绪，头显网络仍需现场核对。若中断，保留最后一步、首条错误和记录目录，区分本机 8769 监听、8446 网页、远端 3031 连接及各自的 PID。历史上曾遇到 Windows 接收连接失败和找不到 PowerShell 7。未定位时查看本轮 `backend.log` 与 `https.log`，另查 `ar/web-result.json` 确认退出结果，勿强杀或自动重试。
+
+**本次验证**　34 项启动器与组装包离线测试通过。本机回环用模拟后端核对 8769 身份、8446 HTTPS 页面和退出释放，未加载真机 SDK。启动诊断未改变网页、HUD、运动参数、规划节拍、授权及停止核验。等用户到实验室明确确认后才做新的零写入预检，旧授权不可复用。下一轮空载重点记录 200 mm 动态追赶实际触发情况、速度和顿挫、反向前冲、松手余程，以及正常断开后同一头显刷新重连和重新接管。
 
 **当前版本 · V1.1 连续操作候选**　唯一入口 [AR200-start.cmd](AR200-start.cmd)，绑定 `aa26b2688422`，路径 `web/.tmp/field200-aa26b2688422`。见[启动、重连与退出说明](docs/v11-console-rejoin.md)。现场确认、预检后启动，不自动回位。正常断开且停稳核验通过后保留本轮 SDK 连接，同一头显浏览器刷新再连接，重新按两次 A。结束整轮要回电脑按 Q 并核对收尾。失败、未决或停止未确认不得重连。未连接设备，须等用户到场明确授权。
 
