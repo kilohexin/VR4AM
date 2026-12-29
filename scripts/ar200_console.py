@@ -8,6 +8,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,11 +16,11 @@ import threading
 import time
 
 ROOT=Path(__file__).resolve().parents[1]
-RELEASE='aa26b268842233742a6024d1fb62e7d1e5c5faa9cf08cac4d59d8ec0d9d8b340'
+RELEASE='2fb74db8b14c2ed49d9cea49b646321916ef4e13b297b207668326a8a0ac56ae'
 APP=ROOT/'web/.tmp'/('field200-'+RELEASE[:12])
 PY=APP/'.venv/Scripts/python.exe'
 RO_CONFIG_SHA='08b3094d911c7b9fffe058904a81be0d691dec3e48f09dd53998dce5f3150143'
-PROFILE='v11-glide-j1-sprint-050'
+PROFILE='v11-step-fixed-200-050'
 J1_CAP=.50
 V11_CONFIRM=('I_APPROVE_REAL_TOWARDJ_GRIP_SESSION_ONE_READY_MOVEJ_PER_OPERATOR_CONFIRMED_PREPARE'
              '_V11_J1_SPRINT_200_050_REJOIN_WITH_CLAW_TOOL_SPIN_AND_GRASP_POSES_AR60_SPATIAL_SMOOTH_V1')
@@ -58,12 +59,20 @@ def lan_choices(interfaces):
     return sorted(valid)
 
 
+def local_lans():
+    try:
+        interfaces=json.loads(capture([NODE,'-p',
+            "JSON.stringify(Object.fromEntries(Object.entries(require('os').networkInterfaces()).map("
+            "([name,ips])=>[name,ips.filter(a=>!a.internal&&a.family==='IPv4').map(a=>a.address)])))"]))
+        choices=lan_choices(interfaces)
+    except (OSError,subprocess.SubprocessError,ValueError,TypeError,AttributeError) as e:
+        raise ValueError('无法读取本机网卡，请检查 Node，用 ipconfig 核对 Wi-Fi 的 IPv4 地址。') from e
+    require(choices,'未发现可用的实验室局域网地址。用 ipconfig 核对 Wi-Fi 私有 IPv4，排除虚拟网卡、VPN 和 169.254 自分配地址。')
+    return choices
+
+
 def choose_lan():
-    interfaces=json.loads(capture([NODE,'-p',
-        "JSON.stringify(Object.fromEntries(Object.entries(require('os').networkInterfaces()).map("
-        "([name,ips])=>[name,ips.filter(a=>!a.internal&&a.family==='IPv4').map(a=>a.address)])))"]))
-    choices=lan_choices(interfaces)
-    require(choices,'未发现可用的实验室局域网地址，请先检查电脑网络')
+    choices=local_lans()
     if len(choices)==1:
         lan=choices[0]
     else:
@@ -71,7 +80,8 @@ def choose_lan():
         i=input('输入头显所在 Wi-Fi 对应的序号 > ').strip()
         require(i in {str(n) for n in range(1,len(choices)+1)},'已取消')
         lan=choices[int(i)-1]
-    print(f'本次将使用 https://{lan}:8446/ ，请核对头显所在网络。')
+    print(f'本次将使用 https://{lan}:8446/ ，请核对头显和电脑在同一可信局域网。')
+    print('如头显打不开，核对 Wi-Fi 客户端隔离和防火墙的 8446 入站规则。8769 仅供本机使用。')
     return lan
 
 
@@ -113,6 +123,14 @@ def log_hint(name,text):
         return '8769 接收连接失败（WinError 64）。检查 backend.log 中监听后的报错，核对本机回环网络及安全软件记录。'
     if 'pwsh.exe' in text and 'ENOENT' in text:
         return '找不到 PowerShell 7（pwsh.exe）。检查安装路径和启动器的备用路径，Windows PowerShell 5 不能替代。'
+    if any(code in text for code in ('CERT_HAS_EXPIRED','CERT_NOT_YET_VALID','ERR_CERT_DATE_INVALID')):
+        return '8446 证书有效期异常。请核对电脑和头显时间，勿忽略证书错误。'
+    if 'ERR_TLS_CERT_ALTNAME_INVALID' in text or 'cert.checkIP' in text:
+        return '8446 证书与地址不匹配。请核对当前 Wi-Fi 地址和本轮网址，勿沿用旧书签。'
+    if any(code in text for code in ('CreateSelfSigned','CertificateRequest','PrivateKeyPem','ERR_OSSL_')):
+        return '8446 临时证书生成或加载失败。请核对 PowerShell 7、Node 和本机证书策略。'
+    if any(code in text for code in ('SELF_SIGNED_CERT','ERR_SSL_','tls-error','ERR_TLS_')):
+        return '8446 TLS 握手失败。请核对本轮网址、证书指纹、头显信任状态和系统时间。'
     if any(code in text for code in ('EADDRINUSE','10048','address already in use','already in use by another')):
         return f'{port} 端口被占用。用 netstat -ano 查监听 PID，在任务管理器核对进程，勿强杀控制程序。'
     if 'EADDRNOTAVAIL' in text or 'Object.values(networkInterfaces())' in text:
@@ -174,13 +192,16 @@ def check_https():
     # Without --lab the pinned proxy serves the UI only on an ephemeral
     # loopback port. It checks its own certificate and closes before READ.
     print('正在本机自检证书和网页，不访问设备…')
-    result=subprocess.run([NODE,APP/'web/scripts/ar60Proxy.mjs'],cwd=APP,
-        env=proxy_env(),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,timeout=40)
+    try:
+        result=subprocess.run([NODE,APP/'web/scripts/ar60Proxy.mjs'],cwd=APP,
+            env=proxy_env(),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,timeout=40)
+    except (OSError,subprocess.SubprocessError) as e:
+        raise ValueError('本地 HTTPS 自检无法启动或超时，尚未开始设备预检。检查 Node、PowerShell 7 和临时证书生成。') from e
     if result.returncode or b' verified' not in result.stdout:
         hint=log_hint('https.log',result.stdout.decode('utf8','replace'))
         raise ValueError('本地 HTTPS 自检失败，尚未开始设备预检。'+(hint or '请检查 Node、PowerShell 7、Vite 和网页文件。'))
-    print('本地 HTTPS 自检通过，临时端口已关闭。')
+    print('本地 HTTPS 自检通过，临时端口已关闭。头显证书信任与网络可达性仍需现场确认。')
 
 
 def cmd(name):
@@ -196,24 +217,27 @@ def check():
         rpc=capture(cmd('local_rpc_connections.py'))
         require(NODE.is_file(),f'找不到 Node，请核对 {NODE}')
         step='检查本机监听端口，请检查 netstat 是否可用'
-        table=subprocess.check_output(['netstat.exe','-ano','-p','TCP'],cwd=APP,timeout=5).decode('ascii','ignore')
+        table=subprocess.check_output(['netstat.exe','-ano'],cwd=APP,timeout=5).decode('ascii','ignore')
     except (OSError,subprocess.SubprocessError) as e:
         raise ValueError(f'本机检查失败或超时。{step}。') from e
+    require(rpc.isascii() and rpc.isdecimal() and table.strip(),'本机连接表不完整，无法确认 SDK 与端口占用，请检查 netstat。')
     busy=[]
     for row in map(str.split,table.splitlines()):
-        if len(row)<4:
+        if not row or row[0]!='TCP':
             continue
+        require(len(row)==5 and row[4].isdigit(),'本机 TCP 表不完整，无法确认 SDK 与端口占用。')
         local,remote=row[1].split(':')[-1],row[2].split(':')[-1]
         pid=row[4] if len(row)>4 and row[4].isdigit() else '未知'
-        if row[3]=='LISTENING' and local in ('8769','8446'):
+        if row[3] in ('LISTEN','LISTENING') and local in ('8769','8446'):
             busy.append(f'本机 {local} 已被占用（PID {pid}）')
-        if rpc!='0' and row[3]=='ESTABLISHED' and remote=='3031':
-            busy.append(f'本机已有到远端 3031 的连接（PID {pid}）')
+        if row[3] in ('ESTABLISHED','SYN_SENT','SYN_SEND','CLOSE_WAIT') and remote=='3031':
+            busy.append(f'疑似 SDK 占用，远端 3031 连接尚未释放（PID {pid}）')
     # The earlier RPC check remains authoritative even if the owner just exited.
     if rpc!='0' and not any('远端 3031' in item for item in busy):
-        busy.append('首次检查发现远端 3031 连接，复查未取得 PID')
+        busy.append('首次检查发现远端 3031 连接，疑似 SDK 占用，复查未取得 PID')
     if busy:
         raise ValueError('，'.join(busy)+'。请在任务管理器「详细信息」核对 PID，确认停稳后从原控制端正常退出，勿强杀进程。')
+    status('本机未发现 8769 / 8446 监听或远端 3031 SDK 连接。此检查不覆盖其他电脑。')
 
 
 def files():
@@ -276,9 +300,13 @@ def review(d,p,device,save=False):
     argv=cmd('run_v11_field.py')+['--config',p['control'],'--reference-survey',report,
             '--ready-pose',p['ready'],'--output',d/'ar','--expires-utc',expires()]
     row=preview(argv,path if save else None)
-    require(row['ar60_release_id']==RELEASE and row['lead_profile']==PROFILE and row['v11_survey_current']
+    require(row['ar60_release_id']==RELEASE,'启动预览与发行包版本不一致，请核对运行文件清单，勿重试连接。')
+    require(row['lead_profile']==PROFILE and row['v11_survey_current']
             and row['plan_period_ms']==100 and not row.get('kinematics_observer')
-            and row['stop_limits_ms']==[1000,300,1000]
+            and row['stop_limits_ms']==[3000,300,1000]
+            and row['stop_pending_ms']==1000 and row['release_policy']=='single_verified_stop'
+            and row['reverse_policy']=='fixed_origin_step_brake'
+            and row['pair_wait_ms']==180 and row['pair_drain_ms']==60
             and row['connection_task_timeout_ms']==1000
             and row['stop_task_timeout_ms']==1000
             and row['extended_j1_limit_rad']==J1_CAP
@@ -383,6 +411,10 @@ def wait_console(d,backend,proxy,lan):
         log=(d/'https.log').read_bytes()
         if b' verified' in log:
             status(f'[5/5] 本机 HTTPS 自检就绪 https://{lan}:8446/  请用同一网络的头显打开，保持此窗口开启。')
+            fingerprint=re.search(rb' listening [^\r\n]* ((?:[A-F0-9]{2}:){31}[A-F0-9]{2})\r?$',log,re.M)
+            if fingerprint:
+                status('本轮临时证书 SHA-256',fingerprint[1].decode('ascii'))
+            status('证书每次启动重新生成。指纹不符或无法核实时请勿继续，勿关闭浏览器证书检查。')
             break
         if i and i%25==0:
             phase='已监听，等待本机 HTTPS 响应' if b' listening ' in log else '等待网页进程报告监听'
@@ -476,7 +508,9 @@ if __name__=='__main__':
             with launch_lock(ROOT/'.tmp/ar200-launch.lock'):
                 ensure_package()
                 if args.check_startup:
+                    check()
                     files()
+                    status('本机可选局域网 IPv4',*local_lans())
                     check_https()
                     print('配置及启动依赖已核对，未连接设备。')
                 if args.manual:

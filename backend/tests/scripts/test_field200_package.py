@@ -34,12 +34,14 @@ def test_separate_profile_binding_and_readonly_required(tmp_path):
     assert 'watch_console' in source and 'operator_end_or_unverified_cleanup' in source
     assert 'finish_owner' in (stage/'backend/app/api/teleop_ws.py').read_text(encoding='utf8')
     assert 'allows_browser' in (stage/'backend/app/api/sweep_settings.py').read_text(encoding='utf8')
-    assert 'from app.v11.field_session import FieldGlideSession' in (
+    assert 'from app.v11.field_session import DirectFieldSession' in (
         stage/'backend/app/control/robot_control.py').read_text(encoding='utf8')
     assert 'self.next_command_at_slot(workspace, aim, orientation, sample, last_dispatch)' in (
         stage/'backend/app/control/docker_grasp_session.py').read_text(encoding='utf8')
     proxy=(stage/'web/scripts/ar60Proxy.mjs').read_text(encoding='utf8')
-    assert 'v11-glide-j1-sprint-050' in proxy and 'id.side_lead_mm===200' in proxy
+    assert 'v11-step-fixed-200-050' in proxy and 'id.side_lead_mm===200' in proxy
+    assert 'self.step_current(current, sample, goal.p, timing)' in (
+        stage/'backend/app/control/docker_grasp_session.py').read_text(encoding='utf8')
     assert 'id.extended_j1_limit_rad===0.5' in proxy
     assert 'id.kinematics_subscription===false' in proxy
     assert 'id.stop_verification_ms===1000' in proxy
@@ -54,6 +56,26 @@ def test_build_rejects_unexpected_source():
         pack.change('a a','a','b')
     with pytest.raises(ValueError):
         pack.change('untouched','a','b')
+
+
+def test_field_motion_identity_binds_packaged_lua_files_from_disk(tmp_path):
+    import importlib.util
+    stage=pack.build(tmp_path)
+    path=stage/'scripts/real_robot_native_jog_window.py'
+    spec=importlib.util.spec_from_file_location('field_motion_identity',path)
+    identity=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(identity)
+    manifest=manifest_for(stage)
+    scripts={k:v for k,v in manifest.items() if k.endswith('.lua')}
+    assert len(scripts)==5
+    original=identity.runtime_hashes()
+    assert {k:v for k,v in original.items() if k.endswith('.lua')}==scripts
+    name=next(iter(scripts))
+    (stage/name).write_bytes(b'-- changed in test')
+    assert identity.runtime_hashes()[name]!=original[name]
+    (stage/name).unlink()
+    with pytest.raises(FileNotFoundError):
+        identity.runtime_hashes()
 
 
 def test_restore_only_exact_release_and_keep_existing_evidence(tmp_path):

@@ -19,12 +19,34 @@ def deny(event,args):
         raise AssertionError("offline_only")
 
 
-def replay(package,admission,trace,*,profile=False,probe_gaps=False,extra_ms=0):
+def continuous_prefixes(hands, lease_ns):
+    """No XR pairing evidence in this replay. Reject the tail until a new Grip zero."""
+    last=None
+    blocked=False
+    for row in hands:
+        if row['event']=='release' or row.get('relative_sweep') is None:
+            last=None
+            blocked=False
+        elif last is None:
+            blocked=any(row['relative_sweep'])
+            last=row
+        else:
+            if (row['generation']!=last['generation'] or row['input_seq']!=last['input_seq']+1
+                    or not 0<=row['received_ns']-last['received_ns']<lease_ns):
+                blocked=True
+            last=row
+        if not blocked:
+            yield row
+
+
+def replay(package,admission,trace,*,profile=False,probe_gaps=False,extra_ms=0,continuity=False,
+           carry_targets=False,prefixes_only=False):
     root=Path(__file__).resolve().parents[1]
     sys.path[:0]=[str(package/'backend'),str(package),str(root/'backend')]
     from scripts.check_ar60_release import check,manifest_for,release_id
     from scripts import run_v11_field
-    from app.v11.field_session import FieldGlideSession
+    from app.v11 import field_session
+    FieldGlideSession=getattr(field_session,'DirectFieldSession',field_session.FieldGlideSession)
     from app.v11.field_glide import FieldPlanner
     from app.control.finite_position_types import PositionIntent
     from app.commissioning.finite_position_site import MdhPositionModel
@@ -86,6 +108,13 @@ def replay(package,admission,trace,*,profile=False,probe_gaps=False,extra_ms=0):
                 hands.append(row)
     at=0
     stats=Counter()
+    if prefixes_only:
+        from app.control.finite_position_types import INPUT_NS
+        hands=list(continuous_prefixes(hands,INPUT_NS))
+        retained={(f['generation'],f['input_seq']) for f in hands if f['event']=='held'}
+        stats['recorded_slots']=len(slots)
+        slots={k:v for k,v in slots.items() if k in retained}
+        stats['excluded_unpaired_slots']=stats['recorded_slots']-len(slots)
     probes={}
     precursors=set()
     outcomes=[]
@@ -143,6 +172,9 @@ def replay(package,admission,trace,*,profile=False,probe_gaps=False,extra_ms=0):
                     if not .19999<=arc<=.200001:
                         raise ValueError('missing_full_arc')
                     last_target=cmd[0].p
+                elif getattr(sim,'fixed_origin',False):
+                    if not 0<=arc<=.200001 or not sim._glide.endpoint.retreating:
+                        raise ValueError('failed_direct_turn')
                 elif not (-.018001<=arc<0 and sim._sweep_target_changed(
                         cmd[0].p,last_target,aim,last_target,allow_fine=True)):
                     raise ValueError('failed_reverse')
@@ -155,11 +187,12 @@ def replay(package,admission,trace,*,profile=False,probe_gaps=False,extra_ms=0):
     def count_checks(planner,*args):
         attempts[stats['slots']]+=1
         return checked(planner,*args)
-    s=last=None
+    s=last=last_intent=None
+    continuity_rows=[]
     for f in hands:
         at=f['received_ns']
         if f['event']=='release' or f.get('relative_sweep') is None:
-            s=last=None
+            s=last=last_intent=None
             continue
         if s is None:
             s=FieldGlideSession(adapter,NS(generation=f['generation']),heartbeat=beat,
@@ -203,8 +236,39 @@ def replay(package,admission,trace,*,profile=False,probe_gaps=False,extra_ms=0):
         s.sweep_acceleration=event['requested_joint_acceleration_radps2']
         p=sample.actual_tcp.p
         prior=last or p
+        sample.motion_state=k.get('motion_state')
+        sample.running_motion=k.get('running_motion')
         aim=s.sweep_aim(w,sample,event['desired_p'],prior)
         last=event['target_p']
+        if continuity:
+            # Keep the original measured feedback on every slot. Optionally
+            # feed back the last accepted proposal to test consecutive skips.
+            # Neither mode predicts a different physical trajectory.
+            desired=event['desired_p']
+            prior_intent=last_intent or p
+            lead=s.tracking_lead(w,aim,p)
+            first=w.next_target(aim,p,lead)
+            def changed(point):
+                return s._sweep_target_changed(point,prior,desired,prior_intent,allow_fine=True)
+            accepted=changed(first)
+            result=calculate(s,w,aim,sample,at) if accepted else None
+            dispatched=bool(result and changed(result[0].p))
+            def arc_mm(point):
+                return round((w.heading(point)-w.heading(p))*math.hypot(*p[:2])*1000,2)
+            if dispatched and (math.dist(result[0].p,p)>lead+1e-8 or not w.contains_feedback(result[0].p)
+                    or abs(result[1][0]-sample.actual_q[0])>.500001):
+                raise ValueError('continuity_invalid_target')
+            decision='dispatch' if dispatched else ('skipped' if result or not accepted else 'no_solution')
+            stats[decision]+=1
+            if carry_targets:
+                last=result[0].p if dispatched else prior
+            if dispatched or not carry_targets:
+                last_intent=desired
+            continuity_rows.append(dict(motion=event['motion_id'],mode=s.aim_kind,
+                previous=arc_mm(prior),original=arc_mm(event['target_p']),requested=arc_mm(desired),
+                candidate=arc_mm(result[0].p) if dispatched else None,decision=decision,
+                soft_brake=getattr(s,'_slow_turn',None) is not None))
+            continue
         if not s._arc:
             continue
         stats['yaw_slots']+=1
@@ -247,6 +311,8 @@ def replay(package,admission,trace,*,profile=False,probe_gaps=False,extra_ms=0):
         stats['arc_at_200']+=int(arc>=.199999)
     if stats['slots']!=len(slots) or not slots:
         raise ValueError('missing_slot')
+    if continuity:
+        return dict(stats,rows=continuity_rows,carry_targets=carry_targets,sdk_loaded='lebai_sdk' in sys.modules)
     if profile:
         pstats.Stats(profiler).strip_dirs().sort_stats('cumulative').print_stats(24)
     def pct(i):
@@ -274,9 +340,15 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile',action='store_true')
     parser.add_argument('--probe-gaps',action='store_true')
+    parser.add_argument('--continuity',action='store_true')
+    parser.add_argument('--carry-targets',action='store_true')
+    parser.add_argument('--prefixes-only',action='store_true',
+                        help='exclude slots from first missing or stale input until the next Grip')
     parser.add_argument('--extra-ms',type=int,choices=(0,2),default=0)
     for name in ('package','admission','trace'):
         parser.add_argument(name,type=Path)
     args=parser.parse_args()
     print(json.dumps(replay(args.package.resolve(),args.admission,args.trace,
-                            profile=args.profile,probe_gaps=args.probe_gaps,extra_ms=args.extra_ms)))
+                            profile=args.profile,probe_gaps=args.probe_gaps,extra_ms=args.extra_ms,
+                            continuity=args.continuity or args.carry_targets,carry_targets=args.carry_targets,
+                            prefixes_only=args.prefixes_only)))

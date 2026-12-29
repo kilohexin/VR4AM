@@ -75,7 +75,7 @@ async def test_archived_timeout(archive,purpose,delay):
 async def test_archived_regrip(archive,confirmed):
     import math
     from types import SimpleNamespace as NS
-    from app.v11.field_session import FieldGlideSession
+    from app.v11.field_session import DirectFieldSession as FieldGlideSession
     from app.control.finite_position_types import PositionIntent
     from app.commissioning.finite_position_site import MdhPositionModel
     from app.robots.lebai_codec import pose_from_lebai
@@ -210,8 +210,8 @@ web=runpy.run_path(str(Path(os.environ['FIELD_TEST_PACKAGE'])/'scripts/run_finit
 
 
 async def test_manual_entry_matches_assembled_release_without_starting_it():
-    from app.v11.field_session import FieldGlideSession
-    from app.v11.field_glide import ReleasePlanner
+    from app.v11.field_session import DirectFieldSession as FieldGlideSession
+    from app.v11.direct_follow import FixedPlanner
     from scripts.check_ar60_release import check,manifest_for,release_id
     package=Path(os.environ['FIELD_TEST_PACKAGE'])
     manual=runpy.run_path(str(Path(__file__).with_name('ar200_console.py')))
@@ -220,7 +220,7 @@ async def test_manual_entry_matches_assembled_release_without_starting_it():
     assert manual['RELEASE']==release_id(manifest_for(package))
     assert manual['PROFILE']==web['PROFILE']==FieldGlideSession.lead_profile
     assert manual['J1_CAP']==FieldGlideSession.planner_class.j1_limit_rad==.50
-    assert FieldGlideSession.planner_class is ReleasePlanner
+    assert FieldGlideSession.planner_class is FixedPlanner
     assert (web['OPERATOR_RETURN_CONFIRM']+'_V11_J1_SPRINT_200_050_REJOIN'
             +web['GRASP_CONFIRM_SUFFIX']+'_AR60_SPATIAL_SMOOTH_V1')==manual['V11_CONFIRM']
 
@@ -759,3 +759,135 @@ async def test_verification(case):
         assert c.write_calls==[('stop_move',)]
     finally:
         await a.disconnect()
+
+
+@pytest.mark.parametrize('race',['release','B','disconnect','lost','cancel','stale','tracking'])
+async def test_direct_release_fence(race):
+    """One stop request and one verification even on teardown or slow reply."""
+    import asyncio
+    from app.v11.field_session import DirectFieldSession
+    control,a,c,clock=await rig(at_ready=True)
+    try:
+        seq=227
+        def beat():
+            nonlocal seq
+            seq+=1
+            control.latest.publish(frame(seq,False,session_id='quest-test'),clock.now_ns())
+        async def heartbeat(seconds):
+            await clock.sleep(seconds)
+            beat()
+        a._sleep=heartbeat
+        beat()
+        await control.tick()
+        await control.arm()
+        await control.prepare()
+        s=control.finite_position_session
+        assert type(s) is DirectFieldSession
+        initial=type('Initial',(),dict(sweep=(0.,)*3,spin=0))()
+        assert not s.handoff_release(initial)
+        s._grip_up=True
+        assert not s.handoff_release(initial)
+        a._begin_motion_epoch()
+        s.motion_id=9
+        s.gate.released=True
+        a.position_busy=a._motion_accepted=a._motion_write_stop_required=True
+        assert s.handoff_release(initial)
+        if race=='tracking':
+            s.release_pending=False
+            s.phase='fault'
+            s.reason='position_headset_input_unavailable'
+        saved=control.control_generation
+        entered,complete=asyncio.Event(),asyncio.Event()
+        calls=[]
+        old=c.stop_move
+        async def delayed():
+            calls.append(1)
+            entered.set()
+            await complete.wait()
+            clock.advance_ms(3100 if race=='lost' else 1450)
+            await old()
+        c.stop_move=delayed
+        original=control._install_position_session
+        def install():
+            if race=='stale':
+                clock.advance_ms(135)
+            original()
+        control._install_position_session=install
+        stopping=asyncio.create_task(control.tick())
+        await asyncio.wait_for(entered.wait(),1)
+        assert s.closed and control._grip_stop_in_progress
+        assert control.control_generation>saved
+        with pytest.raises(RuntimeError,match='position_busy'):
+            await control.command_gripper(.5)
+        other=None
+        if race=='B':
+            other=asyncio.create_task(control.disarm())
+        if race=='disconnect':
+            other=asyncio.create_task(control.on_disconnect())
+        if race=='cancel':
+            stopping.cancel()
+        await asyncio.sleep(0)
+        assert calls==[1] and not a._stop_transaction.confirmed
+        complete.set()
+        if race=='cancel':
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+        else:
+            await stopping
+        if other:
+            await other
+        assert calls==[1]
+        if race=='lost':
+            assert control._stop_unverified and a._latched_fault
+            assert control.mode.value=='FAULT'
+        else:
+            assert a._stop_transaction.confirmed and not control._fault
+            if race=='release':
+                assert control.finite_position_session is not s
+                assert control.finite_position_session.phase=='ready'
+                assert control.finite_position_session.gate.latest is None
+            elif race=='disconnect':
+                assert control.mode.value=='DISCONNECTED'
+            elif race in ('B','stale','tracking'):
+                assert control.mode.value=='DISARMED'
+                assert control.finite_position_session is None
+    finally:
+        await a.disconnect()
+
+
+async def test_isolated_direct_terminal_identity(monkeypatch):
+    from types import SimpleNamespace as NS
+    from tests.robots.test_docker_pose_observation import rig as simulator
+    a=simulator()
+    a.position_pose_follow_vr=False
+    a.direct_docker=a.position_arm_sweep_vr=True
+    a._docker_admission={'port':13030}
+    a._docker_test_container='offline'
+    a._motion_calls=NS(unknown_methods=set())
+    a._latched_fault=None
+    calls=[]
+    async def read(self,client,task,*args):
+        calls.append(task)
+        return 'RUNNING' if task==9 else 'FINISHED'
+    monkeypatch.setattr(RealFinitePositionAdapter,'_read_retained_task_state',read)
+    async def sample(task=7,purpose='position_progress'):
+        return await a._read_retained_task_state(a._client,task,{},1,purpose)
+    assert await sample()=='FINISHED'
+    assert await sample()=='FINISHED'
+    await sample(purpose='state')
+    assert calls==[7]
+    await sample(purpose='stop_verification')
+    a._pump.generation+=1
+    await sample()
+    a.position_binding=object()
+    await sample()
+    a._motion_calls.unknown_methods.add('towardj')
+    await sample()
+    assert calls==[7]*5
+    a._motion_calls.unknown_methods.clear()
+    assert await sample(9)==await sample(9)=='RUNNING'
+    await sample()
+    assert calls[-3:]==[9,9,7]
+    a.direct_docker=False
+    await sample()
+    assert len(calls)==9

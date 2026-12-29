@@ -367,6 +367,58 @@ function rig(){
  return {xr,input,inputs,claws,cancelled,stops,frame,setNow:(t:number)=>{now=t;}};
 }
 
+it.each([-1,1] as const)('RC uses a single tracked trigger for signed roll %i and cancels on conflict',sign=>{
+ const r=rig();
+ const s:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
+  policy:'finite_position_web',continuous_sweep:true,arm_sweep:true,spin_enabled:true,bidirectional_spin:true,grasp_pose:'side'}};
+ function apply(t:number,left:number|null,right:number){
+  r.setNow(t);r.xr.update(s,t);
+  const f:VRFrame={v:1,type:'vr_frame',session_id:'quest-test',seq:t,client_mono_ms:t,
+   tracking_valid:true,visibility:'visible',left_trigger:left,right:{p:[0,0,-.4],q:[0,0,0,1],grip:false,trigger:right}};
+  expect(finiteXRTransportFrame(f,true,true).left_trigger).toBe(left);
+  expect(finiteXRTransportFrame(f,true)).not.toHaveProperty('left_trigger');
+  r.xr.apply(f);
+ }
+ const hold=(t:number)=>apply(t,sign<0?1:0,sign>0?1:0);
+ apply(0,0,0);
+ for(let t=20;t<=160;t+=20)hold(t);
+ expect(r.inputs).toHaveLength(0);
+ hold(180);
+ expect(r.inputs.at(-1)).toMatchObject({spin:sign,relative_sweep:[0,0,0]});
+ apply(200,1,1);
+ expect(r.inputs.at(-1).kind).toBe('release');
+ const count=r.inputs.length;
+ for(let t=220;t<=420;t+=20)hold(t);
+ expect(r.inputs).toHaveLength(count);
+ apply(440,0,0);
+ for(let t=460;t<=640;t+=20)hold(t);
+ expect(r.inputs.at(-1).spin).toBe(sign);
+ apply(660,null,1);
+ expect(r.inputs.at(-1).kind).toBe('release');
+ expect(r.claws).toHaveLength(0);
+});
+
+it('keeps the last acknowledged claw goal separate from stale physical feedback',()=>{
+ const r=rig();r.xr.update({...state,claw_target:.7,claw_hold_on:true,claw_sample_age_ms:10},0);
+ expect(r.xr.clawPreview).toMatchObject({actual:.5,holdOn:true,target:.7});
+ r.setNow(91);expect(r.xr.clawPreview).toMatchObject({actual:null,holdOn:null,target:.7});
+});
+
+it('does not start a sweep on combined Grip and Trigger until both release',()=>{
+ const r=rig();
+ const s:RobotStateMessage={...state,backend:'LEBAI',finite_position:{...state.finite_position!,
+  policy:'finite_position_web',continuous_sweep:true,arm_sweep:true,spin_enabled:true,bidirectional_spin:true,grasp_pose:'side'}};
+ const apply=(t:number,grip:boolean,left:number)=>{
+  r.setNow(t);r.xr.update(s,t);r.xr.apply({v:1,type:'vr_frame',session_id:'quest-test',seq:t,
+   client_mono_ms:t,tracking_valid:true,visibility:'visible',left_trigger:left,
+   right:{p:[0,0,-.4],q:[0,0,0,1],grip,trigger:0}},{p:[0,0,0],q:[0,0,0,1]});
+ };
+ apply(0,false,0);apply(20,true,.9);apply(40,true,0);
+ expect(r.inputs).toHaveLength(0);
+ apply(60,false,0);apply(80,true,0);
+ expect(r.inputs.at(-1)).toMatchObject({kind:'held',relative_sweep:[0,0,0]});
+});
+
 it('Docker Trigger drains arm, grasps with Grip held, then recaptures without chasing queued hand motion',()=>{
  const r=rig();let s:RobotStateMessage={...state,backend:'LEBAI_DOCKER',finite_position:{...state.finite_position!,policy:'finite_position_docker'}};
  const apply=(t:number,grip:boolean,x:number,trigger:number)=>{

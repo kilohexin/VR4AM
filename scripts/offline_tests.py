@@ -27,8 +27,15 @@ if sys.argv[1:2]==['--v11-package']:
             or not (package/'backend/app/v11/field_session.py').is_file()):
         raise ValueError('expected local V1.1 package')
     sys.path.insert(0,str(package/'backend'))
+    # pytest's pythonpath=["."] can put the original backend ahead of the
+    # assembled copy. Bind the package before pytest changes sys.path.
+    import app
+    if Path(app.__file__).resolve()!=(package/'backend/app/__init__.py'):
+        raise RuntimeError('wrong offline test package')
     os.environ['FIELD_TEST_PACKAGE']=str(package)
     del sys.argv[1:3]
+else:
+    os.environ.pop('FIELD_TEST_PACKAGE',None)
 import pytest
 
 targets = sys.argv[1:] or [

@@ -242,3 +242,59 @@ def test_timeout_waiting_for_backend_never_probes_before_listening(tmp_path,monk
         console.verify_backend(tmp_path,SimpleNamespace(pid=321,poll=lambda:None))
     assert '[3/5]' not in capsys.readouterr().out
     assert 30<=clock[0]<30.3
+
+
+@pytest.mark.parametrize('second,first,expected',[
+    ('TCP [::1]:40961 [::1]:3031 ESTABLISHED 712', '0', 'PID 712'),
+    ('TCP 127.0.0.1:40961 10.2.3.4:3031 SYN_SENT 81', '0', 'PID 81'),
+    ('TCP 127.0.0.1:40961 10.2.3.4:3031 CLOSE_WAIT 82', '0', 'PID 82'),
+    ('TCP [::]:8446 [::]:0 LISTENING 123', '0', 'PID 123'),
+    ('TCP [::1]:40961 [::1]:3031 TIME_WAIT 0', '1', '复查未取得 PID'),
+    ('', '0', '连接表不完整'),
+    ('TCP [::1]:40961 [::1]:3031 ESTABLISHED', '0', 'TCP 表不完整'),
+])
+def test_check_catches_new_owners_and_incomplete_table(monkeypatch,second,first,expected):
+    monkeypatch.setattr(console,'capture',lambda cmd:first if 'local_rpc' in str(cmd) else console.RELEASE)
+    monkeypatch.setattr(console,'NODE',console.ROOT/'AR200-start.cmd')
+    monkeypatch.setattr(console.subprocess,'check_output',lambda *a,**kw:second.encode())
+    with pytest.raises(ValueError,match=expected) as failure:
+        console.check()
+    assert '10.2.3.4' not in str(failure.value)
+
+
+@pytest.mark.parametrize('output', ['not-json','[]','{"test":["private"]}','{"VPN":["10.0.0.1"]}'])
+def test_unavailable_network_has_local_hint_without_dump(monkeypatch,output):
+    monkeypatch.setattr(console,'capture',lambda args:output)
+    with pytest.raises(ValueError,match='ipconfig') as failure:
+        console.local_lans()
+    assert output not in str(failure.value)
+
+
+@pytest.mark.parametrize('code,expected',[
+    ('CERT_HAS_EXPIRED','有效期'),('CERT_NOT_YET_VALID','时间'),
+    ('ERR_TLS_CERT_ALTNAME_INVALID','地址'),('CreateSelfSigned','证书生成'),
+    ('ERR_OSSL_PEM_NO_START_LINE','证书生成'),('tls-error','TLS'),
+])
+def test_certificate_failures_are_redacted(monkeypatch,code,expected):
+    monkeypatch.setattr(console,'proxy_env',lambda:{})
+    def failed(args,**kwargs):
+        assert '--lab' not in args
+        return console.subprocess.CompletedProcess(args,1,(code+' private').encode())
+    monkeypatch.setattr(console.subprocess,'run',failed)
+    with pytest.raises(ValueError,match=expected) as failure:
+        console.check_https()
+    assert 'private' not in str(failure.value)
+
+
+def test_verified_proxy_prints_only_certificate_digest(tmp_path,monkeypatch,capsys):
+    import msvcrt
+    from types import SimpleNamespace
+    child=SimpleNamespace(pid=42,poll=lambda:None)
+    digest=':'.join(['AB']*32)
+    (tmp_path/'https.log').write_bytes(
+        f't listening {{ address: secret }} {digest}\r\nt verified\r\n'.encode())
+    monkeypatch.setattr(msvcrt,'kbhit',lambda:True)
+    monkeypatch.setattr(msvcrt,'getwch',lambda:'q')
+    console.wait_console(tmp_path,child,child,'127.0.0.1')
+    text=capsys.readouterr().out
+    assert digest in text and 'SHA-256' in text and 'secret' not in text

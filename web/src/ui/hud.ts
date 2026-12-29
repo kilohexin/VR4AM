@@ -332,7 +332,13 @@ function modeTone(mode: TeleopMode): string {
 
 export function readableFault(fault: string | null): string {
   if (!fault) return '无';
+  if (/^(sdk_timeout|snapshot_rpc_result_unknown|sdk_call_failed)(:|$)/.test(fault))
+    return '控制器通信未确认，请核实现场静止并检查连接，勿重复发送';
   const labels: Record<string, string> = {
+    grasp_orientation_drift: '工具方向偏差过大，请松开 Grip，确认停稳后检查工具与姿态',
+    grasp_switch_unreachable: '当前点无法原地切姿，请向内移动后重试',
+    grasp_switch_feedback_left_validated_path: '切姿偏离核验路径，请检查工具和实际姿态',
+    mixed_transfer_pending: '等待伸缩和升降完成，再接续横扫',
     position_completion_timeout: '目标到位超时，请检查仿真速度倍率',
     position_not_finished: '目标尚未完成，请检查仿真速度倍率',
     position_reported_rate_limit: '反馈速度或加速度超过当前运行档位',
@@ -350,7 +356,7 @@ export function readableFault(fault: string | null): string {
     control_overrun: '控制周期连续超时',
     invalid_numeric: '控制数据包含无效数值',
     workspace_violation: '目标超出工作空间',
-    grasp_workspace: '夹爪超出仿真工作区，停止确认后可按 B 复位',
+    grasp_workspace: '工具超出工作区，请确认停稳并检查实际位置',
     joint_limit: '目标超出关节限制',
     joint_safety_window: '目标超出仿真关节安全范围',
     ik_joint_jump: '逆解关节变化过大',

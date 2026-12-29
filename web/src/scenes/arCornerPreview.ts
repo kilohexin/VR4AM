@@ -37,6 +37,9 @@ export interface ArClawPreview {
   readonly actual: number | null;
   readonly target: number | null;
   readonly pending: boolean;
+  readonly preview?: boolean;
+  readonly holdOn?: boolean | null;
+  readonly acknowledged?: number | null;
 }
 
 export interface ArWorkspaceBounds {
@@ -156,11 +159,11 @@ export class ArCornerPreview {
     const tcp = Array.from({length: 3}, (_, i) => formatNumber(state?.actual_tcp.p[i] ?? NaN, 3));
     const actual = closurePercent(claw.actual);
     const target = closurePercent(claw.target);
-    const key = [...joints, ...tcp, actual, target, claw.pending,
+    const key = [...joints, ...tcp, actual, target, claw.pending,claw.preview,claw.holdOn,claw.acknowledged,
       this.workspace.visible, this.sweepVolume.visible, this.positioning].join('|');
     if (this.lastTelemetryKey === key) return;
     this.lastTelemetryKey = key;
-    this.drawReadout(joints, tcp, actual, target, claw.pending);
+    this.drawReadout(joints, tcp, actual, target, claw);
     this.texture.needsUpdate = true;
   }
 
@@ -296,7 +299,7 @@ export class ArCornerPreview {
 
   private drawReadout(
     joints: readonly string[], tcp: readonly string[],
-    actual: number | null, target: number | null, pending: boolean,
+    actual: number | null, target: number | null, claw: ArClawPreview,
   ): void {
     const c = this.context;
     c.clearRect(0, 0, WIDTH, HEIGHT);
@@ -325,7 +328,7 @@ export class ArCornerPreview {
       const x = 576 + 173 * i;
       this.drawReading('XYZ'[i], value, x, x + 154, 365);
     });
-    this.drawClaw(actual, target, pending);
+    this.drawClaw(actual, target, claw);
 
     c.textAlign = 'left';
     c.font = `600 25px ${FACE}`;
@@ -356,7 +359,7 @@ export class ArCornerPreview {
     c.textAlign = 'left';
   }
 
-  private drawClaw(actual: number | null, target: number | null, pending: boolean): void {
+  private drawClaw(actual: number | null, target: number | null, claw: ArClawPreview): void {
     const c = this.context;
     const barX = 577;
     const barWidth = 518;
@@ -366,8 +369,13 @@ export class ArCornerPreview {
     c.fillText(`当前 ${actual === null ? '—' : `${actual}%`}`, barX, 553);
     c.textAlign = 'right';
     c.fillStyle = '#ffcb85';
-    c.fillText(`目标 ${target === null ? '—' : `${target}%`}`, barX + barWidth, 553);
-    if (pending) c.fillText('待确认', barX + barWidth, 495);
+    const label=claw.preview?'预览':!claw.pending&&claw.acknowledged!=null?'下发':'目标';
+    c.fillText(`${label} ${target === null ? '—' : `${target}%`}`, barX + barWidth, 553);
+    if (claw.pending) c.fillText('待确认', barX + barWidth, 495);
+    else if (claw.holdOn!==undefined) {
+      c.font = `500 23px ${FACE}`;
+      c.fillText(actual===null?'反馈不可用':`保持信号 ${claw.holdOn==null?'—':claw.holdOn?'开':'关'} · 负载未知`,barX+barWidth,495);
+    }
 
     c.fillStyle = '#264359';
     c.fillRect(barX, 584, barWidth, 20);

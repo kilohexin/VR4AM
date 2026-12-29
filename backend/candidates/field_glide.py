@@ -1,5 +1,6 @@
 """Offline site geometry for V1.1. No network, SDK, dispatch, or configuration writes."""
 import math
+from contextlib import contextmanager
 import numpy as np
 from scipy.spatial.transform import Rotation
 from app.control.docker_grasp_session import ARRIVAL_RAD, TOP_MARGIN_M
@@ -70,22 +71,35 @@ class FieldPlanner(SprintChase):
         super().__init__(settings,model,SiteFrame(workspace),orientation,acceleration=acceleration)
         self._points=None
 
-    def plan(self,now,stamp,actual,target,rate,*,slot_time=None):
-        # Only pure FK for identical joints within one synchronous calculation.
-        # Never carry a feedback sample or a path decision to a later slot.
+    @contextmanager
+    def slot_poses(self):
+        # This scope contains no await and never retains controller data.
+        if self._points is not None:
+            raise RuntimeError('nested_field_slot')
         self._points={}
         try:
-            return super().plan(now,stamp,actual,target,rate,slot_time=slot_time)
+            yield self._forward
         finally:
             self._points=None
 
-    def _xyz(self,q):
+    def plan(self,now,stamp,actual,target,rate,*,slot_time=None):
+        # Only pure FK for identical joints within one synchronous calculation.
+        # Never carry a feedback sample or a path decision to a later slot.
+        if self._points is not None:
+            return super().plan(now,stamp,actual,target,rate,slot_time=slot_time)
+        with self.slot_poses():
+            return super().plan(now,stamp,actual,target,rate,slot_time=slot_time)
+
+    def _forward(self,q):
         if self._points is None:
-            return super()._xyz(q)
+            return self.model.forward(q)
         key=tuple(q)
         if key not in self._points:
-            self._points[key]=super()._xyz(q)
+            self._points[key]=self.model.forward(q)
         return self._points[key]
+
+    def _xyz(self,q):
+        return self._forward(q)[0]
 
     def _poses_ok(self,poses):
         # Apply the same rotations in one call, then check in path order.

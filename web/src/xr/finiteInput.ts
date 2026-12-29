@@ -13,8 +13,10 @@ function isRealSweepReleaseHold(state:RobotStateMessage|null):boolean {
   && (state.finite_position.reason==='position_input_expired'||state.finite_position.reason==='grasp_workspace_limit');
 }
 
-export function finiteXRTransportFrame(frame:VRFrame,includeToolTrigger=false):VRFrame {
- return {...frame,right:{...frame.right,grip:false,trigger:includeToolTrigger?frame.right.trigger:0}};
+export function finiteXRTransportFrame(frame:VRFrame,includeToolTrigger=false,bidirectional=false):VRFrame {
+ const {left_trigger,...base}=frame;
+ return {...base,right:{...frame.right,grip:false,trigger:includeToolTrigger?frame.right.trigger:0},
+  ...(bidirectional&&includeToolTrigger?{left_trigger:left_trigger??null}:{})};
 }
 
 export function relativeToolPitch(from:Quat,to:Quat):number {
@@ -51,10 +53,16 @@ export class FiniteXRInput {
  private sweepAnchor:{p:Vec3;reach:number;height:number;lastHeading:number;turn:number}|null=null;
  private wristSince:number|null=null;
  private wristFollowing=false;
+ private wristDirection:-1|0|1=0;
+ private spinNeutral=false;
  constructor(private position:FinitePositionInput,private sendClaw:(m:GripperRequestMessage)=>void,
   private cancelClaw:(id:string)=>void,private now:()=>number=()=>performance.now()){}
  update(state:RobotStateMessage|null,receivedAt:number):void {
   const enteredHold=enteredFiniteHold(this.state?.finite_position,state?.finite_position);
+  if(this.wristDirection && (this.state?.finite_position?.bidirectional_spin!==state?.finite_position?.bidirectional_spin
+    || this.state?.finite_position?.spin_enabled!==state?.finite_position?.spin_enabled)){
+   this.position.release();this.clearSweep();this.mustRelease=true;
+  }
   if(this.state?.finite_position?.generation!==state?.finite_position?.generation)this.reset('xr_generation_changed');
   this.state=state;this.receivedAt=receivedAt;
   if(enteredHold){
@@ -77,14 +85,21 @@ export class FiniteXRInput {
   const edge=pressed&&!this.graspButtonDown;
   this.graspButtonDown=pressed;
   const s=this.state,f=s?.finite_position,t=this.now();
-  if(!edge||!f?.grasp_pose||this.poseFollowing||this.sweepAnchor||this.wristFollowing||this.wristSince!==null||f.phase!=='ready'||s?.robot_state!=='IDLE'
+  if(!edge||!f?.grasp_pose||f.bidirectional_spin&&!this.spinNeutral||this.poseFollowing||this.sweepAnchor||this.wristFollowing||this.wristSince!==null||f.phase!=='ready'||s?.robot_state!=='IDLE'
     ||s.backend==='LEBAI'&&(this.pending!==null||this.clawDirection!==0)
     ||s.manual_input_ready!==true||s.fault||s.recovery_phase||t<this.receivedAt||t-this.receivedAt>=100)return;
   this.position.selectGraspPose(f.grasp_pose==='side'?'top':'side');
  }
- get clawPreview():{actual:number|null;target:number|null;pending:boolean} {
-  return {actual:this.state?.gripper??null,target:this.realClawPreview?.target??this.realClawCommitted,
-   pending:this.pending!==null&&this.realClawCommitted!==null};
+ get clawPreview(){
+  const state=this.state;
+  const age=state?.claw_sample_age_ms;
+  const elapsed=this.now()-this.receivedAt;
+  const live=!!state&&elapsed>=0&&elapsed<100&&(age===undefined||age!==null&&age+elapsed<100);
+  const pending=this.pending!==null&&this.realClawCommitted!==null;
+  return {actual:live?state.gripper:null,holdOn:live?state.claw_hold_on??null:null,
+   target:this.realClawPreview?.target??(pending?this.realClawCommitted
+    :state?.claw_target===undefined?this.realClawCommitted:state.claw_target),
+   pending,preview:this.realClawPreview!==null,acknowledged:state?.claw_target??null};
  }
  holdClaw(direction:-1|0|1,stamp:number,tracked=true):void {
   this.buttonClaw=true;
@@ -112,11 +127,15 @@ export class FiniteXRInput {
   const ready=s?.finite_position?.vr_enabled===true&&s.manual_input_ready===true&&!s.fault&&!s.recovery_phase
    &&['ARMED','ACTIVE','HOLD'].includes(s.mode)&&['IDLE','MOVING'].includes(s.robot_state)
    &&frame.tracking_valid&&frame.visibility==='visible'
-   &&frame.right.p.every(Number.isFinite)&&Number.isFinite(frame.right.trigger)
+   &&frame.right.p.every(Number.isFinite)&&Number.isFinite(frame.client_mono_ms)
+   &&Number.isFinite(frame.right.trigger)&&frame.right.trigger>=0&&frame.right.trigger<=1
    &&frame.right.q.every(Number.isFinite)&&Math.abs(Math.hypot(...frame.right.q)-1)<1e-3;
   if(!ready){this.reset('xr_input_unavailable');return;}
   const frameGap=this.lastTime===null?0:frame.client_mono_ms-this.lastTime;
-  if(frameGap<0||frameGap>100){
+  const dual=s.backend==='LEBAI'&&s.finite_position?.policy==='finite_position_web'
+   &&s.finite_position.continuous_sweep===true&&s.finite_position.spin_enabled===true
+   &&s.finite_position.grasp_pose!=null&&s.finite_position.bidirectional_spin===true;
+  if(frameGap<0||frameGap>100||dual&&this.lastTime!==null&&(frameGap===0||frameGap===100)){
    this.cancelRealClawPreview();
    if(s.backend==='LEBAI'&&s.finite_position?.continuous_sweep===true&&frameGap>100&&frameGap<250){
     // Leave the stale intent for the backend to revoke and verify its stop.
@@ -128,9 +147,14 @@ export class FiniteXRInput {
   this.lastTime=frame.client_mono_ms;
   const displayWindow=s.backend==='LEBAI_DOCKER'&&s.finite_position?.policy==='finite_position_docker'?500:100;
   const feedbackFresh=t>=this.receivedAt&&t-this.receivedAt<displayWindow;
+  const left=dual?frame.left_trigger:0;
+  const right=frame.right.trigger;
+  const valid=left!=null&&Number.isFinite(left)&&left>=0&&left<=1;
+  const neutral=valid&&left<.2&&right<.2;
+  const direction=valid&&left>=.65&&right<.2?-1:valid&&right>=.65&&left<.2?1:0;
   if(isRealSweepReleaseHold(s)){
    this.cancelRealClawPreview();
-   if(!frame.right.grip&&frame.right.trigger<.65&&feedbackFresh&&s.robot_state==='IDLE'){
+   if(!frame.right.grip&&(dual?neutral:right<.65)&&feedbackFresh&&s.robot_state==='IDLE'){
     this.position.release(true);this.mustRelease=false;
    }else this.mustRelease=true;
    return;
@@ -141,6 +165,28 @@ export class FiniteXRInput {
    &&s.finite_position.arm_sweep===true;
   const realGrasp=realSweep&&s.finite_position?.grasp_pose!=null;
   const rightTrigger=frame.right.trigger;
+  if(dual){
+   if(frame.right.grip&&(right>=.2||valid&&left>=.2)){
+    this.position.release();this.clearSweep();this.cancelRealClawPreview();
+    this.mustRelease=true;return;
+   }
+   // Only a fresh, exclusive press may start a turn. Opposite presses,
+   // tracking loss and partial release cannot re-arm a held trigger.
+   const blocked=!feedbackFresh||t-frame.client_mono_ms>=100||frame.right.grip||this.clawDirection!==0||this.pending!==null
+    ||(!this.wristFollowing&&(s.robot_state!=='IDLE'||s.finite_position?.phase!=='ready'));
+   if(blocked||!valid||left>=.2&&right>=.2||this.wristDirection&&direction!==this.wristDirection){
+    if(this.wristDirection){
+     this.position.release();this.clearSweep();this.mustRelease=true;
+    }
+    this.spinNeutral=false;
+   }
+   if(neutral&&!blocked)this.spinNeutral=true;
+   if(!neutral&&!frame.right.grip){
+    this.cancelRealClawPreview();
+    if(this.sweepAnchor){this.position.release();this.clearSweep();this.mustRelease=true;}
+    if(!this.spinNeutral||!direction)return;
+   }
+  }
   if(!docker&&this.pending&&(!clawFeedbackFresh||frame.right.grip)){
    this.cancelRealClawPreview();
    if(!clawFeedbackFresh)this.trigger=null;
@@ -157,7 +203,7 @@ export class FiniteXRInput {
    if(realSweep&&(this.sweepAnchor||realGrasp&&this.wristFollowing)){
     // Status delivery can lag behind fresh XR input. Continue only the
     // existing gesture; entry and progress still require fresh SDK feedback.
-    this.applyArmSweep(frame,head,false,realGrasp&&this.wristFollowing&&rightTrigger>=.65,t);
+    this.applyArmSweep(frame,head,false,realGrasp&&this.wristFollowing&&rightTrigger>=.65?1:0,t);
     return;
    }
    // Display latency cannot authorize another target. Release the finite
@@ -166,7 +212,7 @@ export class FiniteXRInput {
    this.poseFollowing=false;this.poseGripDown=true;this.clearSweep();return;
   }
   const armSweep=realSweep||docker&&s.finite_position?.arm_sweep===true;
-  const wristPressed=armSweep&&(docker||realGrasp&&s.finite_position?.spin_enabled===true)&&rightTrigger>=.65;
+  const wristPressed=frame.right.grip?0:dual?direction:armSweep&&(docker||realGrasp&&s.finite_position?.spin_enabled===true)&&rightTrigger>=.65?1:0;
   const clawDirection=this.buttonClaw&&t>=this.clawInputAt&&t-this.clawInputAt<100?this.clawDirection:0;
   if(this.buttonClaw&&!realGrasp){
    const dt=this.clawTime===null?0:Math.max(0,Math.min(50,t-this.clawTime))/1000;
@@ -346,11 +392,11 @@ export class FiniteXRInput {
   this.sendClaw({v:1,type:'gripper_request',request_id:this.pending,value});
  }
  private clearSweep():void {
-  this.sweepAnchor=null;this.wristSince=null;this.wristFollowing=false;
+  this.sweepAnchor=null;this.wristSince=null;this.wristFollowing=false;this.wristDirection=0;this.spinNeutral=false;
  }
- private applyArmSweep(frame:VRFrame,head:Pose|null|undefined,canStart:boolean,wristPressed:boolean,now:number):void {
+ private applyArmSweep(frame:VRFrame,head:Pose|null|undefined,canStart:boolean,wristPressed:-1|0|1,now:number):void {
   if(!frame.right.grip&&!wristPressed){
-   this.position.release();this.clearSweep();this.mustRelease=false;return;
+   this.position.release();this.sweepAnchor=null;this.wristDirection=0;this.wristSince=null;this.wristFollowing=false;this.mustRelease=false;return;
   }
   if(this.mustRelease)return;
   if(this.wristFollowing&&frame.right.grip){
@@ -358,10 +404,11 @@ export class FiniteXRInput {
   }
   if(!frame.right.grip){
    if(this.sweepAnchor){this.position.release();this.sweepAnchor=null;}
+   this.wristDirection=wristPressed;
    this.wristSince??=now;
    if(this.wristFollowing||(now-this.wristSince>=150&&canStart&&this.state?.robot_state==='IDLE')){
     this.wristFollowing=true;
-    this.position.offerSweep([0,0,0],true);
+    this.position.offerSweep([0,0,0],wristPressed);
    }
    return;
   }

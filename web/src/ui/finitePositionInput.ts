@@ -37,11 +37,12 @@ export class FinitePositionInput {
   this.send({v:1,type:'finite_position_input',session_id:this.sessionId,generation:this.generation,
    seq:++this.seq,kind:'held',vector:[0,0,0],grasp_pose:pose});
  }
- offerSweep(sweep:Vec3,spin=false):void {
-  if(!this.sessionId.startsWith('xr-finite-')||!isArmSweep(sweep))return;
+ offerSweep(sweep:Vec3,spin:-1|0|1=0):void {
+  if(!this.sessionId.startsWith('xr-finite-')||!isArmSweep(sweep)
+   ||(spin!==0&&((spin!==1&&spin!==-1)||sweep.some(Boolean))))return;
   this.held=true;this.outstanding=true;
   this.send({v:1,type:'finite_position_input',session_id:this.sessionId,generation:this.generation,
-   seq:++this.seq,kind:'held',vector:[0,0,0],relative_sweep:sweep,...(spin?{spin:1}:{})});
+   seq:++this.seq,kind:'held',vector:[0,0,0],relative_sweep:sweep,...(spin?{spin}:{})});
  }
  observe(phase:string):void {
   if(['planning','executing','draining'].includes(phase))this.sawBusy=true;

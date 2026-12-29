@@ -38,6 +38,7 @@ export interface ControllerSample extends TrackedPoseSample {
 export interface ControllerPairSample {
   left: LeftControllerSample;
   right: ControllerSample;
+  pairedLeftTrigger: number | null;
 }
 
 export function readControllers(
@@ -48,10 +49,17 @@ export function readControllers(
   const sources = Array.from(inputSources);
   const leftSource = sources.find(({handedness}) => handedness === 'left');
   const rightSource = sources.find(({handedness}) => handedness === 'right');
-  return {
-    left: readLeftController(frame, referenceSpace, leftSource),
-    right: readRightControllerSource(frame, referenceSpace, rightSource),
-  };
+  const left = readLeftController(frame, referenceSpace, leftSource);
+  const right = readRightControllerSource(frame, referenceSpace, rightSource);
+  // The legacy single-hand display clamps inputs. A bad channel must never
+  // look like an exclusive press of the opposite trigger.
+  const lt = leftSource?.gamepad?.buttons[TRIGGER_BUTTON_INDEX]?.value;
+  const rt = rightSource?.gamepad?.buttons[TRIGGER_BUTTON_INDEX]?.value;
+  const validPair = left.trackingValid && right.trackingValid && left.faceButtonsSupported
+    && right.questFaceButtonsSupported && left.p.every(Number.isFinite)
+    && Math.abs(Math.hypot(...left.q)-1)<1e-3 && !(left.openButton && left.closeButton);
+  return {left, right, pairedLeftTrigger: validPair && lt != null && rt != null
+    && lt>=0 && lt<=1 && rt>=0 && rt<=1 ? lt : null};
 }
 
 export function readRightController(

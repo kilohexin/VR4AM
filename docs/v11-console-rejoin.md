@@ -1,6 +1,8 @@
 # V1.1 连续操作候选
 
-当前分支 `codex/ar60-continuity`。本机包 `web/.tmp/field200-aa26b2688422`，运行版本 `aa26b268842233742a6024d1fb62e7d1e5c5faa9cf08cac4d59d8ec0d9d8b340`。仅完成离线验证和本机回环，未经本轮现场验收。
+当前分支 `codex/ar60-continuity`。本机包 `web/.tmp/field200-2fb74db8b14c`，版本 `2fb74db8b14c2ed49d9cea49b646321916ef4e13b297b207668326a8a0ac56ae`。控制台应显示 `v11-step-fixed-200-050`。这版已选作[后续优化基线](../HANDOFF.md)，[本轮现场测试](v11-step-field-review-2026-12-29.md)因运动中姿态偏差超限终止，未完整通过。旧包 `0b4a4d6995df` 及原始记录保留。不要在旧会话仍占用 SDK 时启动。
+
+短断流时暂不下发。只有在 180 ms 内已收到匹配的连续输入，才最多额外等 60 ms 让积压帧追上。等待时已发出的动作可能仍在进行。出现要求重新握持的提示时，松开 Grip，确认停稳后再握。若停止未确认，请结束操作并检查现场。
 
 ## 从本次归档恢复网页
 
@@ -8,8 +10,8 @@ GitHub 保存程序源码、测试、锁文件和校验清单。现场配置、�
 
 在新的 Windows 检出目录重建时保留 Git 历史，按项目说明安装依赖，在 `web` 下执行 `npm ci`。组装器要同时核对两个网页版本。仅在新的空构建目录中执行以下步骤，切勿覆盖现场运行文件。
 
-1. 用本次提交的完整网页源码和 `vite.teleop.config.ts`，执行 `node node_modules/vite/bin/vite.js build --config vite.teleop.config.ts --configLoader runner --outDir .tmp/v11-field-ui`。应生成 `index-CNSr3ql7.js`。
-2. 在同一提交的独立构建副本中，只将 `web/src/xr/finiteInput.ts` 换成冻结提交 `b4106e4` 的父提交 `88b1231cd6a1e23178bb179a676f8a72659576fa` 中的版本，保留当前 `simulationScene.ts`。使用相同 Vite 命令，将输出目录改为 `dist`。核对生成的 `index-BkeMLYme.js`，将该副本的 `dist` 放到新检出目录的 `web/dist`。不要将旧输入源码放进 V1.1 主目录。
+1. 用 `b801b0a` 的网页源码和 `vite.teleop.config.ts`，执行 `node node_modules/vite/bin/vite.js build --config vite.teleop.config.ts --configLoader runner --outDir .tmp/v11-field-ui`。应生成 `index-CNSr3ql7.js`。将此输出放到新检出目录的 `web/.tmp/v11-field-ui`。RC1 的新网页另行构建。
+2. 在同一历史提交的独立构建副本中，只将 `web/src/xr/finiteInput.ts` 换成冻结提交 `b4106e4` 的父提交 `88b1231cd6a1e23178bb179a676f8a72659576fa` 中的版本，保留 `b801b0a` 的 `simulationScene.ts`。使用相同 Vite 命令，将输出目录改为 `dist`。核对生成的 `index-BkeMLYme.js`，将该副本的 `dist` 放到新检出目录的 `web/dist`。不要将旧输入源码放进 V1.1 主目录。
 3. 在新检出目录根部运行 `.venv/Scripts/python.exe -I scripts/check_ar60_release.py --release-id`，原基础包应以 `6fa0e599e87c` 开头。当前发布标识还绑定本机 Python 和依赖路径，在不同目录或电脑重新组装可能产生不同标识。校验不符时保留原清单和历史包，不要跳过校验。
 
 ## 现场操作

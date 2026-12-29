@@ -184,6 +184,10 @@ xrController = new XRSessionController({
   xr: navigator.xr,
   host: scene,
   onFrame: (frame,head,workspaceYaw) => sendFrame(frame, 'xr',head,workspaceYaw),
+  usesBidirectionalSpin: () => latestRobotState?.backend==='LEBAI'
+    && latestRobotState.finite_position?.continuous_sweep===true
+    && latestRobotState.finite_position.spin_enabled===true
+    && latestRobotState.finite_position.bidirectional_spin===true,
   usesAlignedWorkspace: () => latestRobotState?.backend==='LEBAI_DOCKER'
     && (latestRobotState.finite_position?.grip_xyz===true||latestRobotState.finite_position?.arm_sweep===true),
   onController: updateController,
@@ -402,7 +406,7 @@ function sendFrame(frame: VRFrame, source: TeleopFrameSource, head?:Pose|null,wo
       }
       const includeToolTrigger=latestRobotState.backend==='LEBAI'
         &&latestRobotState.finite_position.grasp_pose!=null&&latestRobotState.finite_position.spin_enabled===true;
-      sendFrameToSocket(finiteXRTransportFrame(frame,includeToolTrigger));
+      sendFrameToSocket(finiteXRTransportFrame(frame,includeToolTrigger,latestRobotState.finite_position.bidirectional_spin===true));
       finiteXR.apply(frame,head,workspaceYaw);
       refreshArClawPreview();
       return;

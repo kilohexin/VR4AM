@@ -47,6 +47,7 @@ export interface XRSessionControllerOptions {
   host: XRRenderHost;
   onFrame(frame: VRFrame,head?:Pose|null,workspaceYaw?:number|null): void;
   usesAlignedWorkspace?(): boolean;
+  usesBidirectionalSpin?(): boolean;
   onController(state: {tracking: boolean; grip: boolean; trigger: number}): void;
   onArmRequest?(): void;
   onGraspButton?(pressed:boolean):void;
@@ -75,6 +76,8 @@ interface SessionContext {
   lastFrameMs: number;
   lastClientMs: number;
   lastSample: ControllerSample;
+  leftTrigger?: number | null;
+  lastTriggerState?: string;
   armLatch: {pressed: boolean; releaseSeen: boolean};
   stopLatch: {pressed: boolean; releaseSeen: boolean};
   clawReleasedSeen:boolean;
@@ -354,6 +357,9 @@ export class XRSessionController {
       return;
     }
     const left=pair.left;
+    if(context.ar && this.options.usesBidirectionalSpin?.()){
+      context.leftTrigger=pair.right.stopButton ? null : pair.pairedLeftTrigger;
+    }else context.leftTrigger=undefined;
     const clawTracked = left.trackingValid&&left.faceButtonsSupported&&!(left.openButton&&left.closeButton)
       &&(!context.ar||(pair.right.trackingValid&&!pair.right.stopButton));
     if(!clawTracked)context.clawReleasedSeen=false;
@@ -400,7 +406,9 @@ export class XRSessionController {
         return;
       }
     }
-    if (!sample.grip && context.lastSample.grip) {
+    if ((!sample.grip && context.lastSample.grip)
+        || (context.leftTrigger!==undefined && context.lastTriggerState!==undefined
+          && context.lastTriggerState!==triggerState(context.leftTrigger,sample.trigger))) {
       // Preserve clutch release even if a new press arrives before 60 Hz output.
       this.emitFrame(context, nowMs, sample, 'visible', true, headQ, head);
       return;
@@ -451,6 +459,7 @@ export class XRSessionController {
     const clientMs = Math.max(nowMs, context.lastClientMs);
     context.lastClientMs = clientMs;
     context.lastSample = sample;
+    context.lastTriggerState=context.leftTrigger===undefined?undefined:triggerState(context.leftTrigger,sample.trigger);
     this.options.onController({
       tracking: sample.trackingValid,
       grip: sample.grip,
@@ -461,7 +470,7 @@ export class XRSessionController {
     );
     // Report the physical Grip first so fault reset still sees a held hand.
     if (stopBeforeFrame) this.options.onStopOrResetRequest?.();
-    this.options.onFrame(createVRFrame({
+    const frame=createVRFrame({
       sessionId: context.sessionId,
       sequence: context.sequence++,
       nowMs: clientMs,
@@ -472,7 +481,9 @@ export class XRSessionController {
       grip: context.ar && sample.stopButton ? false : sample.grip,
       trigger: context.ar && sample.stopButton ? 0 : sample.trigger,
       visibility,
-    }),head,head?context.workspaceYaw:null);
+    });
+    if(context.leftTrigger!==undefined)frame.left_trigger=sample.trackingValid?context.leftTrigger:null;
+    this.options.onFrame(frame,head,head?context.workspaceYaw:null);
 
     if (!sample.trackingValid || !sample.questFaceButtonsSupported) {
       resetFaceLatches(context);
@@ -567,6 +578,11 @@ export class XRSessionController {
   private now(): number {
     return (this.options.now ?? (() => performance.now()))();
   }
+}
+
+function triggerState(left:number|null,right:number):string {
+  const band=(value:number)=>value<.2?0:value<.65?1:2;
+  return left===null?'invalid':`${band(left)}:${band(right)}`;
 }
 
 function invalidPresentationSample(): XRPresentationSample {

@@ -10,16 +10,110 @@ sys.path.insert(0,str(ROOT))
 from scripts.check_ar60_release import manifest_for,check,release_id
 
 FROZEN_ID='6fa0e599e87c340195bc9f0f8ab5be1588772bee4771a979127780d761dd7015'
-PROFILE='v11-glide-j1-sprint-050'
+PROFILE='v11-step-fixed-200-050'
+LUA_ASSETS=('scripts/docker_pvat_live.lua','scripts/docker_pose_live.lua',
+            'scripts/vr_pose_mailbox.lua','scripts/vr_pose_tracker.lua','scripts/vr_pose_path.lua')
 UI_SCRIPT='index-CNSr3ql7.js'
 UI_SHA='97530119872020aee0ffd4f6aa463e81002208427cda7f3eb741601ca29c17a1'
-MODULES=('field_session','field_idle','field_recovery','field_rejoin','field_glide','v11_brake','chase200','glide','staged_chase','coast','follow')
+MODULES=('direct_docker','direct_follow','field_session','field_input','field_identity','field_idle','field_recovery','field_rejoin','field_glide','v11_brake','chase200','glide','staged_chase','coast','follow')
 
 
 def change(source,old,new):
     if source.count(old)!=1:
         raise ValueError('unexpected_source:'+old)
     return source.replace(old,new)
+
+
+def readonly_guard(code):
+    # Keep the helper inside the existing hashed entry, not an unbound import.
+    helper=(ROOT/'scripts/v11_readonly_guard.py').read_text(encoding='utf8')
+    code=change(code,'def runtime_hashes():',helper+'\n\ndef runtime_hashes(locked=None):')
+    marker='    return {p.relative_to(ROOT).as_posix(): sha(p) for p in paths}'
+    code=change(code,marker,'    if locked is not None:\n        return locked_hashes(paths, locked)\n'+marker)
+    code=change(code,'def check(plan, *, approved, expected_hash, expires, confirm):',
+                'def check(plan, *, approved, expected_hash, expires, confirm, locked=None):')
+    code=change(code,"or runtime_hashes() != plan['runtime_hashes']","or runtime_hashes(locked) != plan['runtime_hashes']")
+    marker='        check(plan, approved=approved, expected_hash=expected_hash, expires=expires, confirm=confirm)'
+    code=change(code,'    def admit():','    locked = None\n    def admit():')
+    code=change(code,marker,marker[:-1]+', locked=locked)')
+    marker="        await collect(plan['settings'], admitted_factory, admit, report)"
+    return change(code,marker,"""        start = monotonic_ns()
+        with locked_runtime(ROOT, plan) as locked:
+            await collect(plan['settings'], admitted_factory, admit, report)
+            if report['complete'] and locked is not None:
+                # Include the final full rehash in the original total budget.
+                report.update(complete=False, jacobian_collected=False)
+                locked = None
+                try:
+                    admit()
+                    if monotonic_ns() - start >= preview(plan)['total_budget_ms'] * 1_000_000:
+                        raise ValueError('survey_budget_expired')
+                except Exception as exc:
+                    report.update(error='final_verification_failed', error_type=type(exc).__name__)
+                    raise
+                report.update(complete=True, jacobian_collected=True)""")
+
+
+def direct_control(code):
+    """Build-time adapters, applied to the hash-checked release only."""
+    marker="            if phase=='fault' and self._fault is None:"
+    code=change(code,marker,"""            if (phase=='draining' and getattr(session,'release_pending',False)
+                    and not session.busy and not self._fault):
+                await self._pause_sweep_for_release(session, boundary=False, released=True)
+                return
+"""+marker)
+    code=change(code,'_pause_sweep_for_release(self, session, *, boundary: bool)',
+                '_pause_sweep_for_release(self, session, *, boundary: bool, released=False)')
+    code=change(code,'stop_reason = StopReason.FAULT if boundary else StopReason.STALE',
+                'stop_reason = StopReason.GRIP_RELEASED if released else (StopReason.FAULT if boundary else StopReason.STALE)')
+    code=change(code,'                self.finite_position_session.require_gap_release(session.headset_session,',
+                """                if released:
+                    return  # Already received the release. Fresh generation requires a new zero.
+                self.finite_position_session.require_gap_release(session.headset_session,""")
+    code=change(code,"or getattr(self.finite_position_session,'boundary_pause',False))",
+                """or getattr(self.finite_position_session,'boundary_pause',False)
+                     or getattr(self.finite_position_session,'release_pending',False))""")
+    code=change(code,'                if not session.busy and (boundary or input_gap):',"""                lost=(getattr(session,'fixed_origin',False) and reason in (
+                    'position_input_unavailable','position_headset_input_unavailable','position_input_expired')
+                    and not input_gap)
+                if not session.busy and lost:
+                    await self._pause_sweep_for_release(session,boundary=False,lost=True)
+                elif not session.busy and (boundary or input_gap):""")
+    code=change(code,'*, boundary: bool, released=False)', '*, boundary: bool, released=False, lost=False)')
+    code=change(code,'            self.backend.position_busy = False\n            if boundary:',"""            self.backend.position_busy = False
+            if lost:
+                # A missing tracking stream cannot grant a new Grip. Require
+                # fresh operator unlock and preparation after confirmed rest.
+                await self._require_preparation_after_verified_stop(reason='position_input_expired')
+                return
+            if boundary:""")
+    marker="        if self._explicit_gripper_current is not None:\n            raise RuntimeError('gripper_command_busy')"
+    code=change(code,marker,"""        if self._grip_stop_in_progress or getattr(self.finite_position_session,'release_pending',False):
+            raise RuntimeError('position_busy')
+"""+marker)
+    marker='    async def _stop_backend(self, reason: StopReason) -> bool:'
+    code=change(code,marker,marker+"""
+        # B, release and disconnect can arrive together. Revoke synchronously,
+        # then join the same owned RPC + verification, even if a waiter leaves.
+        task = getattr(self, '_shared_grip_stop', None)
+        if task is not None and not task.done():
+            return await asyncio.shield(task)
+        if (getattr(self.backend,'ar60_enabled',False) is not True
+                and not getattr(self.backend,'direct_docker',False)):
+            return await self._stop_owned(reason)
+        self._advance_control_generation()
+        task=self._shared_grip_stop=asyncio.create_task(self._stop_owned(reason, revoked=True))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Do not release the owner while verification is still running.
+            await asyncio.shield(task)
+            raise
+
+    async def _stop_owned(self, reason, *, revoked=False) -> bool:
+        if not revoked:""")
+    return change(code,'        if not revoked:\n        self._advance_control_generation()',
+                 '        if not revoked:\n            self._advance_control_generation()')
 
 
 def build(parent):
@@ -29,6 +123,8 @@ def build(parent):
     stage=Path(mkdtemp(prefix='field200-',dir=parent))
     manifest={}
     def add(name,data):
+        if name.endswith('.py'):
+            compile(data,name,'exec')
         path=stage/name
         path.parent.mkdir(parents=True,exist_ok=True)
         with path.open('xb') as out:
@@ -96,9 +192,37 @@ def build(parent):
         if run is not None and not run.allows_browser(request):
             raise HTTPException(403, 'operator_browser_required')
 """+marker).encode()
+        if name=='backend/app/control/ar60.py':
+            # Share only geometry and planning. Each transport must still go
+            # through its own exact adapter type and admission checks.
+            code=change(data.decode().replace('\r\n','\n'),
+                        'class RealSweep60Session(RealTowardJSweepSession):','class SweepGeometry:')
+            guard="""        if getattr(adapter,'ar60_enabled',False) is not True or not adapter.position_real_grasp_controls:
+            raise ValueError('ar60_profile_required')"""
+            code=change(code,guard,'')
+            data=(code+"""
+
+class RealSweep60Session(SweepGeometry, RealTowardJSweepSession):
+    def __init__(self, adapter, *args, **kwargs):
+"""+guard+"""
+        super().__init__(adapter,*args,**kwargs)
+""").encode()
+        if name=='backend/app/control/ar60_smooth.py':
+            data=(change(data.decode(),'class SmoothSweepSession(RealSweep60Session):',
+                         'class SmoothGeometry:')+"""
+
+class SmoothSweepSession(SmoothGeometry, RealSweep60Session):
+    pass
+""").encode()
         if name=='backend/app/control/robot_control.py':
             code=change(data.decode().replace('\r\n','\n'),'from app.control.ar60_smooth import SmoothSweepSession',
-                        'from app.v11.field_session import FieldGlideSession as SmoothSweepSession')
+                        'from app.v11.field_session import DirectFieldSession as SmoothSweepSession')
+            code=direct_control(code)
+            code=change(code,'        options={}',"""        options={}
+        if getattr(self.backend,'direct_docker',False) is True:
+            from app.v11.direct_docker import DirectDockerSession
+            session_type=DirectDockerSession
+            options['heartbeat']=self.latest.snapshot""")
             tick='    async def _tick_frame(self) -> None:'
             marker='        read_for_stop = continuous_sweep and self._pending_stop_completion'
             code=change(code,marker,marker+"""
@@ -131,18 +255,48 @@ def build(parent):
             marker='        roll = self.wrist_roll(point,orientation)'
             code=change(data.decode(),marker,marker+"""
         from app.v11.field_recovery import RECOVERY_RAD
-        limit = (RECOVERY_RAD if gap and previous.short_input_gap
+        limit = (RECOVERY_RAD if gap and (previous.short_input_gap or getattr(previous,'release_pending',False))
                  and hasattr(self,'_correcting_gap') else ARRIVAL_RAD)""")
-            data=change(code,'point,roll=roll))>ARRIVAL_RAD):','point,roll=roll))>limit):').encode()
+            code=change(code,'point,roll=roll))>ARRIVAL_RAD):','point,roll=roll))>limit):')
+            heartbeat=code[code.index('    def _headset_age(self):'):code.index('    def near_box_excursion(self, sample):')]
+            code=change(code,heartbeat,'')
+            data=change(code,'class RealTowardJSweepSession(GraspTrackingSession):',
+                        'class SweepHeartbeat:\n'+heartbeat+'\nclass RealTowardJSweepSession(SweepHeartbeat, GraspTrackingSession):').encode()
         if name=='backend/app/control/docker_grasp_session.py':
             code=change(data.decode(),'start.actual_tcp.p)) > ARRIVAL_RAD:',
                         "start.actual_tcp.p)) > (self._start_limit(intent) if hasattr(self,'_start_limit') else ARRIVAL_RAD):")
+            code=change(code,'and self._motion_intent_current(current),',
+                        """and (self.step_current(current, sample, goal.p, timing)
+                                 if sweep and not wrist and hasattr(self,'step_current')
+                                 else self._motion_intent_current(current)),""")
             marker='                            command = self.next_command(workspace, aim, orientation, sample)'
+            code=change(code.replace('\r\n','\n'),'                current = self.gate.latest',
+                        """                if sweep and not wrist and hasattr(self,'synchronize_grip'):
+                    await self.synchronize_grip()
+                    if self.tracking and not self.grip_slot_ready(sample):
+                        await asyncio.sleep(.005)
+                        continue
+                    now = self.clock()
+                current = self.gate.latest""")
             code=change(code.replace('\r\n','\n'),'                        else:\n'+marker,
-                        """                        elif hasattr(self, 'next_command_at_slot'):
+                        """                        elif hasattr(self, 'plan_at_slot'):
+                            command = await self.plan_at_slot(workspace, aim, orientation, sample, last_dispatch)
+                        elif hasattr(self, 'next_command_at_slot'):
                             command = self.next_command_at_slot(workspace, aim, orientation, sample, last_dispatch)
                         else:
 """+marker)
+            code=change(code,'                await self.follow(intent, start)',"""                await self.follow(intent, start)
+                if getattr(self,'release_pending',False):
+                    return""")
+            code=change(code,'            await self.settle(target, timeout=5., goal_joints=target_joints)',"""            if hasattr(self,'handoff_release') and self.handoff_release(initial):
+                return
+            await self.settle(target, timeout=5., goal_joints=target_joints)""")
+            code=change(code,'                    goal_position = workspace.advance(goal_position, previous_input, value)',"""                    if sweep and not wrist and getattr(self,'fixed_origin',False):
+                        planner = getattr(self, '_glide', None)
+                        anchor, origin_input = (planner.endpoint.edge if planner else None) or (tuple(start.actual_tcp.p), (0.,)*3)
+                        goal_position = workspace.advance(anchor, origin_input, value)
+                    else:
+                        goal_position = workspace.advance(goal_position, previous_input, value)""")
             marker='        for p, orientation in poses:'
             code=change(code,marker,"""        correcting = sweep and getattr(self,'_correcting_gap',False)
         errors = [] if correcting else None
@@ -159,6 +313,50 @@ def build(parent):
             from app.v11.field_recovery import correction_path_ok
             if not correction_path_ok(errors, ARRIVAL_RAD):""")
             data=code.encode()
+        if name=='backend/app/robots/lebai_stop_transaction.py':
+            # Observe latency without abandoning or resending an owned call.
+            marker='                await asyncio.wait_for(asyncio.shield(self.task), remaining)'
+            data=change(data.decode(),marker,"""                if self.method=='stop_move' and self.deadline_ns-self.started_ns==3_000_000_000:
+                    soft=max(0.,self.deadline-2.-asyncio.get_running_loop().time())
+                    done,_=await asyncio.wait({self.task},timeout=min(remaining,soft))
+                    if not done:
+                        self.emit(dict(kind='stop_receipt_pending',episode_id=self.episode_id,
+                                       request_id=self.request_id,method=self.method))
+                    remaining=min(self.deadline-asyncio.get_running_loop().time(),
+                                  (self.deadline_ns-self.clock())/1e9)
+                    if remaining<=0:
+                        raise TimeoutError
+"""+marker).encode()
+        if name=='backend/app/robots/finite_position_docker.py':
+            # Match the field adapter for the isolated direct-chain simulation.
+            # A terminal task ID never supplies position, speed or stop evidence.
+            marker='        key=self._docker_task_key(motion_id)\n        pose_display='
+            code=change(data.decode().replace('\r\n','\n'),marker,"""        key=self._docker_task_key(motion_id)
+        if getattr(self,'direct_docker',False) is True:
+            def current():
+                return (self._docker_native and self._docker_test_container
+                        and self._docker_admission and self._docker_admission.get('port')==13030
+                        and self.position_arm_sweep_vr and client is self._client
+                        and self._docker_same_task(key,self._docker_task_key(motion_id))
+                        and not self._latched_fault and not self.position_aborted
+                        and not self._snapshot_calls.closed and not self._snapshot_calls.unknown_methods
+                        and not self._motion_calls.unknown_methods)
+            if (read_purpose in ('state','position_progress') and current()
+                    and self._docker_same_task(self._docker_finished_task,key)):
+                return 'FINISHED'
+            self._docker_finished_task=None
+            state=await super()._read_retained_task_state(client,motion_id,latencies,deadline_ns,read_purpose)
+            if current() and isinstance(state,str) and state.strip().upper()=='FINISHED':
+                self._docker_finished_task=key
+            return state
+        pose_display=""")
+            marker='    def _docker_task_key(self,motion_id):'
+            data=change(code,marker,"""    def _begin_motion_epoch(self):
+        if getattr(self,'direct_docker',False) is True:
+            self._docker_finished_task=None
+        super()._begin_motion_epoch()
+
+"""+marker).encode()
         if name=='backend/app/robots/finite_position_web.py':
             marker='        state=await super()._read_retained_task_state(client,motion_id,latencies,deadline_ns,read_purpose)'
             code=change(data.decode(),marker,"""        # This is the RPC budget, not a new capture time or stop deadline.
@@ -172,10 +370,12 @@ def build(parent):
                 or 0 < deadline_ns-self._clock() < INPUT_NS)):
             return None
 """+marker)
+            code=change(code,'CONTINUOUS_SWEEP_STOP_RPC_TIMEOUT_S = 1.0','CONTINUOUS_SWEEP_STOP_RPC_TIMEOUT_S = 3.0')
+            code=change(code,'CONTINUOUS_SWEEP_STOP_CLEANUP_GRACE_S = 2','CONTINUOUS_SWEEP_STOP_CLEANUP_GRACE_S = 5')
             marker='            self._stop_rpc_timeout_s=CONTINUOUS_SWEEP_STOP_RPC_TIMEOUT_S'
             code=change(code,marker,marker+'\n            self._stop_verification_ns=OPERATOR_RETURN_STOP_VERIFICATION_NS')
             data=change(code,'self._stop_verification_ns=super()._stop_verification_ns',
-                        'self._stop_verification_ns=(OPERATOR_RETURN_STOP_VERIFICATION_NS if self.position_real_continuous_sweep else super()._stop_verification_ns)').encode()
+                        'self._stop_verification_ns=(OPERATOR_RETURN_STOP_VERIFICATION_NS if self.position_real_continuous_sweep or getattr(self,"direct_docker",False) else super()._stop_verification_ns)').encode()
         if name=='scripts/run_ar60_smooth.py':
             name='scripts/run_v11_field.py'
             data=change(data.decode(),'AR60 spatial smooth','V1.1 J1 sprint 200 mm').encode()
@@ -187,14 +387,26 @@ def build(parent):
             code=code[:split]+"""    paths += [ROOT/'.venv'/part for part in
               ('pyvenv.cfg','Scripts/python.exe','Lib/site-packages/field_deps.pth')]
 """+code[split:]
+            if name=='scripts/real_robot_readonly_kinematics.py':
+                code=readonly_guard(code)
+            else:
+                # The motion preview and its pre-connect check must hash every
+                # packaged script. Keep the read-only survey identity unchanged.
+                code=code[:split]+f"    paths += [ROOT/name for name in {LUA_ASSETS!r}]\n"+code[split:]
             data=code.encode()
         if name=='scripts/run_finite_position_web.py':
             code=data.decode().replace('dynamic_60_survey_current','v11_survey_current')
+            code=change(code,'if single.metadata(bound_paths)!=before:raise',
+                        'from app.v11.field_identity import scan_metadata\n        if scan_metadata(bound_paths,single.metadata)!=before:raise')
             code=code.replace('new_ar60_readonly_required','new_v11_readonly_required')
             for old,new in [
                 ('from app.control.ar60_smooth import PROFILE',
-                 'from app.v11.field_session import FieldGlideSession\nPROFILE=FieldGlideSession.lead_profile'),
+                 'from app.v11.field_session import DirectFieldSession as FieldGlideSession\nPROFILE=FieldGlideSession.lead_profile'),
                 ("source='scripts/run_ar60_smooth.py'","source='scripts/run_v11_field.py'"),
+                ("normal_release=('finish_last_accepted_target_no_next_target'",
+                 "normal_release=('grip_single_stop_verify_before_new_zero'"),
+                ("normal_release='finish_last_accepted_target_no_next_target'",
+                 "normal_release='grip_single_stop_verify_before_new_zero'"),
                 ('side_lead_mm=round(1000*FAST)','side_lead_mm=200,connection_task_timeout_ms=1000,stop_task_timeout_ms=1000,gap_recovery_deg=3'),
                 ('CONTINUOUS_SWEEP_STOP_RPC_TIMEOUT_S*1000),300,500]',
                  'CONTINUOUS_SWEEP_STOP_RPC_TIMEOUT_S*1000),300,1000]'),
@@ -203,7 +415,7 @@ def build(parent):
                 ("'side_lead_mm':60","'side_lead_mm':200,'extended_j1_limit_rad':FieldGlideSession.planner_class.j1_limit_rad"),
                 ('extended_j1_limit_rad=JOINT_ONE_BOUND','extended_j1_limit_rad=FieldGlideSession.planner_class.j1_limit_rad'),
                 ("reverse_policy='single_brake_anchor_while_grip_held'",
-                 "reverse_policy='glide_turn_anchor',cruise_trim_max_mm=14,reverse_rebase_mm=10"),
+                 "reverse_policy='fixed_origin_step_brake',pair_wait_ms=180,pair_drain_ms=60,release_policy='single_verified_stop',stop_pending_ms=1000"),
                 ("confirmation=OPERATOR_RETURN_CONFIRM","confirmation=OPERATOR_RETURN_CONFIRM+'_V11_J1_SPRINT_200_050_REJOIN'"),
                 ('PROFILE=FieldGlideSession.lead_profile',
                  'PROFILE=FieldGlideSession.lead_profile\nfrom app.v11.field_rejoin import OperatorRun, POLICY, watch_console'),
@@ -236,13 +448,18 @@ def build(parent):
   }""")
             data=code.replace('AR60 网页','V1.1 网页').encode()
         add(name,data)
-    for name in ('config/default.yaml','config/lm3_visual_kinematics_v1.json',
+    # The Docker adapter pins these files even when all Lua modes are off.
+    for name in (*LUA_ASSETS,
+                 'config/default.yaml','config/fake-lebai.yaml','config/lm3_visual_kinematics_v1.json',
                  '.venv/Scripts/python.exe','.venv/pyvenv.cfg'):
         add(name,(ROOT/name).read_bytes())
     add('.venv/Lib/site-packages/field_deps.pth',(str(ROOT/'.venv/Lib/site-packages')+'\n').encode())
     add('backend/app/v11/__init__.py',b'')
     for mod in MODULES:
         code=(ROOT/f'backend/candidates/{mod}.py').read_text(encoding='utf8')
+        if mod=='field_input':
+            # Preserve the exact trailing newline of the 2fb74db8b14c package.
+            code=code.rstrip('\n')+'\n\n'
         code=code.replace('from candidates.','from app.v11.')
         if mod=='field_session' and PROFILE not in code:
             raise ValueError('field_profile_changed')

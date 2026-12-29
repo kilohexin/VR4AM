@@ -1,8 +1,8 @@
 # VR4Arm — 网页与VR机械臂控制
 
-更新于 **2026 年 12 月 25 日**。当前工作分支为 `codex/ar60-continuity`。
+更新于 **2026 年 12 月 30 日**。当前工作分支为 `codex/ar60-continuity`。
 
-本机手动入口 [AR200-start.cmd](AR200-start.cmd) 已绑定 [V1.1 连续操作候选](docs/v11-console-rejoin.md) `aa26b2688422`。正常断开并完成停稳核验后，同一浏览器可以刷新重连。电脑端按 Q 结束整轮。尚待现场授权及空载验收。下文中的 AR60 为原冻结版。
+本机手动入口 [AR200-start.cmd](AR200-start.cmd) 保留 [V1.1 动态分步现场基线](docs/v11-console-rejoin.md) `2fb74db8b14c`。上一次现场操作因姿态偏差终止。[V1.1 RC1](docs/v11-rc1.md) 独立组装，仅供离线验证。下文中的 AR60 为原冻结版。
 
 **先看[交接清单、阻塞项和后续任务](HANDOFF.md)**，再看 [AR60 固定版本、重建与连续操控](docs/ar60-continuity.md)。 真机 AR 已完成轻物体抓取、搬运和放置。当前优先解决回位中断和短暂断流后的控制恢复，再优化高速跟随。
 
@@ -41,11 +41,11 @@ python -m venv .venv
 .venv/Scripts/python.exe -m pip install -e "./backend[dev,real]"
 Set-Location web
 npm ci
-npm run build:teleop
+node node_modules/vite/bin/vite.js build --config vite.teleop.config.ts --configLoader runner --outDir .tmp/v11-rc1-ui
 Set-Location ..
 ```
 
-`real`是原厂SDK依赖组名称，安装不等于连接。编译运动学实验另需可选`reference-speed`依赖；终点邮箱本身不需要Numba。
+`real` 是原厂 SDK 依赖组名称，安装不等于连接。上面的命令只生成候选网页。重建历史运行包还需[恢复两个冻结网页](docs/v11-console-rejoin.md#从本次归档恢复网页)，请勿覆盖现场包的 dist。编译运动学实验另需可选 `reference-speed` 依赖。
 
 ## 历史终点实验入口与验证
 

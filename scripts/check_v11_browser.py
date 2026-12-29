@@ -40,7 +40,13 @@ const server=await preview(""")
 
 
 async def main():
-    console.ensure_package()
+    if sys.argv[1:]==['--rc']:
+        from scripts.prepare_v11_rc import build
+        console.APP=build(ROOT/'web/.tmp')
+    elif sys.argv[1:]:
+        raise ValueError('unexpected argument')
+    else:
+        console.ensure_package()
     os.environ['FIELD_TEST_PACKAGE']=str(console.APP)
     sys.path[:0]=[str(console.APP/'backend'),str(ROOT/'backend')]
     from fastapi import FastAPI

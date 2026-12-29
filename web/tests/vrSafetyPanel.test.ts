@@ -66,7 +66,8 @@ describe('VR safety presentation', () => {
       fault:'stop_unverified'},true)).toMatchObject({tone:'red',title:'停止状态未确认'});
   });
   it.each([
-    [{fault:'snapshot_rpc_result_unknown',phase:'fault',mode:'FAULT'},true,'无法在线复位'],
+    [{fault:'snapshot_rpc_result_unknown',phase:'fault',mode:'FAULT'},true,'控制器通信未确认'],
+    [{fault:'grasp_orientation_drift',phase:'fault',mode:'FAULT'},true,'工具姿态偏离'],
     [{mode:'STALE'},true,'数据陈旧'],
     [{},false,'手柄不受支持'],
   ] as const)('keeps warnings above explicit preparation progress %j',(changes,supported,title)=>{

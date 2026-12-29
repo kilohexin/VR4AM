@@ -419,7 +419,8 @@ export class SimulationScene {
       ? this.options.stateBuffer.sample(nowNs) : null;
     const arSample = this.arPreview && supportsArmSweepAR(sample?.state) ? sample : null;
     if (this.arPreview) {
-      this.arPreview.updateTelemetry(arSample?.state ?? null, arSample ? this.arClawPreview : EMPTY_AR_CLAW);
+      this.arPreview.updateTelemetry(arSample?.state ?? null, !arSample ? EMPTY_AR_CLAW
+        : arSample.stale ? {...this.arClawPreview, actual:null,holdOn:null} : this.arClawPreview);
       const feedback = !arSample ? 'waiting' : arSample.stale ? 'stale' : 'live';
       if (feedback !== this.arFeedback) {
         this.arFeedback = feedback;

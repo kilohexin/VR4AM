@@ -116,6 +116,7 @@ export function describeVrSafety(
     const pose=finite.grasp_pose==='side'?'水平侧抓':'垂直下抓';
     core.footer='A解锁/准备 · B停止 · 右Grip跟随 · 右摇杆切姿态 · 左X/Y夹爪';
     if(finite.arm_sweep)core.footer='A解锁/准备 · B停止 · 右Grip扫动 · 右扳机自转 · 右摇杆切姿态 · 左X/Y夹爪';
+    if(finite.arm_sweep&&finite.bidirectional_spin)core.footer='A解锁/准备 · B停止 · Grip扫动 · 左右扳机自转 · 右摇杆切姿态 · X/Y夹爪';
     if(finite.grip_xyz)core.footer='A解锁/准备 · B停止 · 按住右Grip平移 · 右摇杆切姿态 · 左X/Y夹爪';
     if(core.tone==='cyan'&&!state.stopPending){
       core.title=finite.phase==='draining'?'正在到位':finite.phase==='planning'?'正在检查目标':pose;
@@ -125,6 +126,7 @@ export function describeVrSafety(
       if(finite.arm_sweep){
         if(finite.phase==='ready')core.instruction='按住右 Grip 从当前位置开始扫动、伸缩和升降';
         if(finite.phase==='executing')core.instruction='手臂左右扫动 · 松开 Grip 后保持';
+        if(finite.reason==='mixed_transfer_pending')core.instruction='伸缩和升降收尾中，保持握持可接续横扫';
       }
       if(finite.grip_xyz){
         if(finite.phase==='ready')core.instruction='按住右 Grip 从当前位置开始跟随';
@@ -132,6 +134,13 @@ export function describeVrSafety(
       }
       if(finite.reason?.startsWith('grasp_switch_')){
         core.title='当前位置无法切换姿态';core.instruction=finite.arm_sweep?'先沿弧移回前方，再切换姿态':'可平移至工作区中间再尝试';
+        if(finite.reason==='grasp_switch_unreachable')core.instruction='向内退回，停稳后再切换';
+        if(finite.reason==='grasp_switch_cancelled'||finite.reason==='grasp_switch_requires_release'){
+          core.title='切换已取消';core.instruction='松开 Grip 和两侧扳机，再选择姿态';
+        }
+        if(finite.reason==='grasp_switch_start_changed'||finite.reason==='grasp_switch_feedback_expired'){
+          core.title='起点状态有变化';core.instruction='等待反馈更新并停稳后重新选择';
+        }
       }
       if(finite.phase==='executing'){
         if(finite.reason==='grasp_workspace_limit'){
@@ -197,6 +206,12 @@ function describeSafety(
     return presentation(readableFault(state.fault), instruction, 'red', 'warning');
   }
   if (state.fault) {
+    if(state.fault==='grasp_orientation_drift'||state.fault==='grasp_switch_feedback_left_validated_path')
+      return presentation('工具姿态偏离','松开 Grip，确认停稳并检查工具标定，不能在线复位','red','warning');
+    if(state.fault==='grasp_workspace')
+      return presentation('实际位置超出工作区','确认停稳，检查 TCP 位置，不能在线复位','red','warning');
+    if(/^(sdk_timeout|snapshot_rpc_result_unknown|sdk_call_failed)/.test(state.fault))
+      return presentation('控制器通信未确认','松开 Grip，核实现场静止并检查连接，勿重复下发','red','warning');
     return presentation('无法在线复位', '保持安全距离，检查 L Master/急停', 'red', 'warning');
   }
   if (state.mode === 'STALE') {

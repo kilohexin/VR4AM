@@ -15,6 +15,7 @@ export interface FinitePositionStatus {
  vr_enabled?:boolean;
  pitch_enabled?:boolean;
  spin_enabled?:boolean;
+ bidirectional_spin?:boolean;
  parallel_virtual_claw?:boolean;
  pose_follow_enabled?:boolean;
  grasp_pose?:'side'|'top'|null;
@@ -36,14 +37,14 @@ export function isFinitePositionInputMessage(value:unknown):value is FinitePosit
     &&value.kind==='held'&&value.hand_pose==null&&value.vector.every(x=>x===0)&&!value.pitch&&!value.spin))
   &&(value.relative_sweep==null||(isArmSweep(value.relative_sweep)&&value.kind==='held'&&value.hand_pose==null&&value.grasp_pose==null
     &&value.vector.every(x=>x===0)&&!value.pitch
-    &&(!value.spin||(value.spin===1&&value.relative_sweep.every(x=>x===0)))))
+    &&(!value.spin||((value.spin===1||value.spin===-1)&&value.relative_sweep.every(x=>x===0)))))
   &&(value.kind!=='release'||(value.vector.every(x=>x===0)&&(!value.pitch||value.pitch===0)&&(!value.spin||value.spin===0)));
 }
 export function isArmSweep(value:unknown):value is Vec3 {
  return isVec3(value)&&Math.abs(value[0])<=2*Math.PI&&Math.abs(value[1])<=1&&Math.abs(value[2])<=1;
 }
 export function isFinitePositionStatus(value:unknown):value is FinitePositionStatus {
- if(!isRecord(value)||!hasExactKeys(value,['policy','phase','generation','entered_steps','motion_id','reason','hardware_verified'],['vr_enabled','pitch_enabled','spin_enabled','blocked_input_seq','parallel_virtual_claw','pose_follow_enabled','grasp_pose','arm_sweep','continuous_sweep','grip_xyz']))return false;
+ if(!isRecord(value)||!hasExactKeys(value,['policy','phase','generation','entered_steps','motion_id','reason','hardware_verified'],['vr_enabled','pitch_enabled','spin_enabled','bidirectional_spin','blocked_input_seq','parallel_virtual_claw','pose_follow_enabled','grasp_pose','arm_sweep','continuous_sweep','grip_xyz']))return false;
  const realSweep=value.policy==='finite_position_web'&&value.arm_sweep===true&&value.vr_enabled===true;
  return ['finite_position_offline','finite_position_web','finite_position_docker'].includes(String(value.policy))&&['inactive','ready','planning','executing','draining','hold','fault'].includes(String(value.phase))
   &&Number.isSafeInteger(value.generation)&&Number(value.generation)>=0&&Number.isSafeInteger(value.entered_steps)
@@ -54,6 +55,7 @@ export function isFinitePositionStatus(value:unknown):value is FinitePositionSta
   &&(!Object.hasOwn(value,'vr_enabled')||typeof value.vr_enabled==='boolean')
   &&(!Object.hasOwn(value,'pitch_enabled')||typeof value.pitch_enabled==='boolean')
   &&(!Object.hasOwn(value,'spin_enabled')||typeof value.spin_enabled==='boolean')
+  &&(!Object.hasOwn(value,'bidirectional_spin')||typeof value.bidirectional_spin==='boolean')
   &&(!Object.hasOwn(value,'parallel_virtual_claw')||typeof value.parallel_virtual_claw==='boolean')
   &&(!Object.hasOwn(value,'pose_follow_enabled')||typeof value.pose_follow_enabled==='boolean')
   &&(value.grasp_pose==null||value.grasp_pose==='side'||value.grasp_pose==='top')
@@ -93,6 +95,7 @@ export interface VRFrame {
   tracking_valid: boolean;
   visibility: VisibilityState;
   right: ControllerState;
+  left_trigger?: number | null;
   head_q?: Quat | null;
 }
 
@@ -134,6 +137,9 @@ export interface RobotStateMessage {
   actual_tcp: Pose;
   actual_q: JointVector;
   gripper: number;
+  claw_hold_on?: boolean | null;
+  claw_target?: number | null;
+  claw_sample_age_ms?: number | null;
   sample_age_ms?: number | null;
   fault?: string | null;
   constraint?: ConstraintKind | null;
@@ -707,7 +713,8 @@ export function isVRFrame(value: unknown): value is VRFrame {
     !isRecord(value) ||
     !hasExactKeys(value, [
       'v', 'type', 'session_id', 'seq', 'client_mono_ms', 'tracking_valid', 'visibility', 'right',
-    ], ['head_q']) ||
+    ], ['head_q','left_trigger']) ||
+    (Object.hasOwn(value,'left_trigger')&&value.left_trigger!==null&&!isUnitInterval(value.left_trigger)) ||
     value.v !== PROTOCOL_VERSION ||
     value.type !== 'vr_frame' ||
     typeof value.session_id !== 'string' ||
@@ -744,6 +751,7 @@ export function isRobotStateMessage(value: unknown): value is RobotStateMessage 
       ['v', 'type', 'server_mono_ns', 'mode', 'robot_state', 'actual_tcp', 'actual_q', 'gripper'],
       [
         'ack_seq', 'sample_age_ms', 'robot_sample_mono_ns', 'fault', 'constraint', 'recovery_phase', 'backend',
+        'claw_hold_on', 'claw_target', 'claw_sample_age_ms',
         'real_robot_mode', 'preflight_ready', 'preflight_reason',
         'translation_scale', 'target_control', 'manual_input_ready', 'preparation_required', 'preparation_unlocked','finite_position',
       ],
@@ -755,7 +763,10 @@ export function isRobotStateMessage(value: unknown): value is RobotStateMessage 
     !isEnumValue(BACKEND_STATES, value.robot_state) ||
     !isPose(value.actual_tcp) ||
     !isJointVector(value.actual_q) ||
-    !isUnitInterval(value.gripper)
+    !isUnitInterval(value.gripper) ||
+    (Object.hasOwn(value,'claw_hold_on')&&value.claw_hold_on!==null&&typeof value.claw_hold_on!=='boolean') ||
+    (Object.hasOwn(value,'claw_target')&&value.claw_target!==null&&!isUnitInterval(value.claw_target)) ||
+    (Object.hasOwn(value,'claw_sample_age_ms')&&!isNullableNonNegativeNumber(value.claw_sample_age_ms))
   ) {
     return false;
   }
